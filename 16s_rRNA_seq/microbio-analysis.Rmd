@@ -1,0 +1,2326 @@
+---
+title: "microbio_analysis"
+author: "wenxia"
+date: "2026-04-22"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Overview
+
+This R Markdown analyzes 16S rRNA gut microbiome data (post QIIME2/DADA2 output), comparing healthy controls (HC) and Long COVID (LC) groups across three intestinal regions (Cecum, Ileum, Sigmoid).
+
+**Analysis pipeline:**
+
+1. **Data import** — Build a `phyloseq` object from QIIME2 `.qza` outputs (feature table, phylogenetic tree, taxonomy, metadata)
+2. **Relative abundance visualization** — Stacked barplots at Phylum/Family/Genus level (by status, region, and individual sample)
+3. **CLR transformation** — Filter ASVs lacking Phylum-level annotation, replace zeros with `zCompositions`, then apply centered log-ratio (CLR) transformation
+4. **Alpha diversity** — Observed, Shannon,and Faith's PD 
+5. **Beta diversity** — PCoA on Aitchison distance (overall and per-region), with PERMDISP to test within-group dispersion
+6. **Differential abundance analysis (ANCOM-BC)** — log2 fold change, visualized as barplot, volcano plot, and boxplot of significant taxa (LC vs HC)
+
+**Input files:**
+
+| File | Description |
+|---|---|
+| `feature-table-filtered-fre.qza` | Filtered ASV/feature table |
+| `rooted-tree.qza` | Phylogenetic tree |
+| `taxonomy.qza` | Taxonomic annotation |
+| `metadata.txt` | Sample metadata (status: HC/LC; region: Cecum/Ileum/Sigmoid) |
+| `feature-table-l6.tsv` | Genus (L6) level abundance table (used for differential abundance plots) |
+| `ancombc-l6-status/`, `ancombc-l6-status-global-status/` | ANCOM-BC output (lfc, se, p-value, q-value) |
+
+**Output:** 
+
+All figures are saved as PDFs to the `figures/` directory
+
+```{r install packages}
+
+if (!requireNamespace("BiocManager", quietly = TRUE))
+  install.packages("BiocManager")
+BiocManager::install(c("phyloseq", "microbiome", "ANCOMBC"))
+install.packages(c( "vegan", "RColorBrewer", "ggpubr"))
+library(phyloseq)
+library(tidyverse)
+library(ggplot2)
+library(patchwork)
+library(RColorBrewer)
+library(ggpubr)
+library(vegan)
+library(ape)
+library(qiime2R)
+
+```
+
+```{r build a phyloseq object} 
+
+# input file path
+feature_table_path = "/Users/wenxia.ren/Documents/16SrRNA/results/feature-table-filtered-fre.qza"
+phy_tree_path = "/Users/wenxia.ren/Documents/16SrRNA/results/rooted-tree.qza"
+taxa_path = "/Users/wenxia.ren/Documents/16SrRNA/results/taxonomy.qza"
+metadata_path = "/Users/wenxia.ren/Documents/16SrRNA/rawdata/metadata.txt"
+# build the phyloseq object
+phy_obj <- qza_to_phyloseq(
+  features = feature_table_path,
+  tree = phy_tree_path,
+  taxonomy = taxa_path,
+  metadata = metadata_path
+)
+# save as rds
+saveRDS(phy_obj, "/Users/wenxia.ren/Documents/16SrRNA/phy_obj.rds")
+# read data
+# load the 16S rRNA dataset
+phy_obj_16S<- readRDS("/Users/wenxia.ren/Documents/16SrRNA/phy_obj.rds")
+# assign dataset to variables
+S16 <- phy_obj_16S
+# setting 'neg' as the reference level
+sample_data(S16)$status <- relevel(factor(sample_data(S16)$status), ref='HC')
+
+```
+
+```{r relative abundance barplot}
+# ==== Convert to Relavant Abundance ====
+S16_rel <- transform_sample_counts(S16, function(x) x / sum(x))
+outdir     <- "/Users/wenxia.ren/Documents/16SrRNA/figures/"
+plot_taxrank_loop <- function(physeq_rel, tax_levels, top_n=NULL,by_region = FALSE,outdir) {
+  for (rank in tax_levels) {
+    # merge ASV if they belong to the same level taxa
+    ps_glom  <- tax_glom(physeq_rel, taxrank = rank, NArm = FALSE)
+    # sum the taxa from all samples, then rank them, 
+    #top_taxa <- names(sort(taxa_sums(ps_glom), decreasing = TRUE))[1:top_n]
+    if (is.null(top_n)) {
+      top_taxa <- names(sort(taxa_sums(ps_glom), decreasing = TRUE))
+    } else {
+      top_taxa <- names(sort(taxa_sums(ps_glom), decreasing = TRUE))[1:top_n]
+    }
+    # keep the top asv data
+    ps_top <- prune_taxa(top_taxa, ps_glom)
+    # convert, each row is the taxa, ssample, abundance, the dim here should be 14 * 45
+    # and add a column, the content is the name without the prefix，NA 替换为 "Unclassified"
+    df <- psmelt(ps_top)
+    # cal the mean value
+    n_taxa = length(top_taxa)
+    # by_region = TRUE 时按 status + region 取平均，否则只按 status
+    if (by_region) {
+      df_mean <- aggregate(
+        as.formula(paste("Abundance ~ status + region +", rank)),
+        data = df,
+        FUN  = mean
+      )
+      x_var   <- "region"
+      facet   <- facet_grid(~ status)
+    } else {
+      df_mean <- aggregate(
+        as.formula(paste("Abundance ~ status +", rank)),
+        data = df,
+        FUN  = mean
+      )
+      x_var <- "status"
+      facet <- NULL
+    }
+    # plot
+
+    p <- ggplot(df_mean, aes(x = .data[[x_var]], y = Abundance, fill = .data[[rank]])) +
+      geom_bar(stat = "identity") +
+      facet+
+      scale_fill_manual(values = colorRampPalette(brewer.pal(12, "Paired"))(n_taxa)) +
+      scale_y_continuous(labels = function(x) x * 100) +
+      labs(
+        #title = paste("Top", top_n, rank, "Relative Abundance"),
+        y     = "Relative Abundance (%)",
+        x     = "",
+        fill  = rank
+      ) +
+      guides(fill = guide_legend(ncol = 2))+
+      theme_bw() +
+      theme(
+        axis.text.x  = element_text(angle = 45, hjust = 1, size = 10,face = "bold"),
+        axis.text.y  = element_text(angle = 45, hjust = 1, size = 10,face = "bold"),
+        axis.title.y = element_text(size = 12, face = "bold"),
+        axis.ticks.x = element_line(),
+        strip.text   = element_text(size = 12, face = "bold"),
+        legend.text  = element_text(size = 7, face = "bold"),
+        plot.title   = element_text(size = 12, face = "bold")
+      )
+    suffix <- ifelse(by_region, "_by_region", "")
+    ggsave(
+      filename = paste0(outdir, "barplot_", tolower(rank), suffix,".pdf"),
+      plot     = p,
+      width    = ifelse(by_region, 14, 8),
+      height   = 6
+    )
+
+    message("Saved: barplot_", tolower(rank), ".pdf")
+  }
+
+  #return(list(plot = p, data = df_mean))
+  return(p)
+  
+}
+
+# phylum level for healthy control and longcovid
+plot_taxrank_loop(S16_rel, tax_levels = c("Phylum"), top_n = NULL, outdir = outdir, by_region = FALSE)
+# phylum level for healthy control and longcovid by region
+plot_taxrank_loop(S16_rel, tax_levels = c("Phylum"), top_n = NULL, outdir = outdir, by_region = TRUE)
+# family level for healthy control and longcovid
+plot_taxrank_loop(S16_rel, tax_levels = c("Family"), top_n = 30, outdir = outdir, by_region = FALSE)
+# family level for healthy control and longcovid by region
+plot_taxrank_loop(S16_rel, tax_levels = c("Family"), top_n = 30, outdir = outdir, by_region = TRUE)
+
+# genus level for healthy control and longcovid
+plot_taxrank_loop(S16_rel, tax_levels = c("Genus"), top_n = 20, outdir = outdir, by_region = FALSE)
+# genus level for healthy control and longcovid by region
+plot_taxrank_loop(S16_rel, tax_levels = c("Genus"), top_n = 20, outdir = outdir, by_region = TRUE)
+######
+plot_taxrank_loop(S16_rel, tax_levels = c("Phylum"), top_n = NULL, outdir = outdir, by_region = TRUE)
+plot_taxrank_loop(S16_rel, tax_levels = c("Phylum"), top_n = NULL, outdir = outdir, by_region = FALSE)
+#plot_taxrank_loop(S16_rel, tax_levels = c("Family"), top_n = 10, outdir = outdir, by_region = TRUE)
+plot_taxrank_loop(S16_rel, tax_levels = c("Genus"), top_n = 20, outdir = outdir, by_region = TRUE)
+plot_taxrank_loop(S16_rel, tax_levels = c("Genus"), top_n = 20, outdir = outdir, by_region = FALSE)
+
+# Genus level
+result = plot_taxrank_loop(S16_rel, tax_levels = c("Genus"), top_n = 20, outdir = outdir, by_region = FALSE)
+result$data
+result$data[order(result$data$Abundance, decreasing = TRUE)[1:5], ]
+result$data %>%
+  group_by(status) %>%
+  arrange(desc(Abundance)) %>%
+  slice_head(n = 5) %>%
+  mutate(Abundance = Abundance * 100)
+
+# ==== Kruskal-Wallis Test at Genus Level ====
+ps_genus <- tax_glom(S16_rel, taxrank = "Genus", NArm = FALSE)
+df_genus <- psmelt(ps_genus)
+library(dplyr)
+kw_results <- df_genus %>%
+  group_by(Genus) %>%
+  summarise(
+    mean_HC = mean(Abundance[status == "HC"], na.rm = TRUE),
+    mean_LC = mean(Abundance[status == "LC"], na.rm = TRUE),
+    p_value = tryCatch(
+      kruskal.test(Abundance ~ status, data = cur_data())$p.value,
+      error = function(e) NA
+    )
+  ) %>%
+  mutate(
+    p_adj = p.adjust(p_value, method = "BH"),
+    log2FC = log2((mean_LC + 1e-6) / (mean_HC + 1e-6))
+  ) %>%
+  arrange(p_adj)
+head(kw_results, 20)
+# 6. 显著的属
+sig_genera <- kw_results %>% filter(p_adj < 0.05)
+print(sig_genera)
+
+# ==== KW Test for Top 5 Genera only ====
+# 先找出各组的top 5
+top5_HC <- result$data %>%
+  filter(status == "HC") %>%
+  arrange(desc(Abundance)) %>%
+  slice_head(n = 5) %>%
+  pull(Genus)
+
+top5_LC <- result$data %>%
+  filter(status == "LC") %>%
+  arrange(desc(Abundance)) %>%
+  slice_head(n = 5) %>%
+  pull(Genus)
+
+# 合并两组top5（去重）
+top5_union <- unique(c(top5_HC, top5_LC))
+top5_union  # 看看是哪些属
+# 筛选这些属的数据
+df_top5 <- df_genus %>%
+  filter(Genus %in% top5_union)
+df_top5
+# 跑KW检验
+kw_top5 <- df_top5 %>%
+  group_by(Genus) %>%
+  summarise(
+    mean_HC = mean(Abundance[status == "HC"], na.rm = TRUE),
+    mean_LC = mean(Abundance[status == "LC"], na.rm = TRUE),
+    p_value = tryCatch(
+      kruskal.test(Abundance ~ status, data = cur_data())$p.value,
+      error = function(e) NA
+    )
+  ) %>%
+  mutate(
+    p_adj = p.adjust(p_value, method = "BH"),
+    log2FC = log2((mean_LC + 1e-6) / (mean_HC + 1e-6))
+  ) %>%
+  arrange(p_value)
+
+print(kw_top5)
+
+# seperate by region
+kw_top5_by_region <- df_top5 %>%
+  group_by(region, Genus) %>%
+  summarise(
+    mean_HC = mean(Abundance[status == "HC"], na.rm = TRUE),
+    mean_LC = mean(Abundance[status == "LC"], na.rm = TRUE),
+    p_value = tryCatch(
+      kruskal.test(Abundance ~ status, data = cur_data())$p.value,
+      error = function(e) NA
+    ),
+    .groups = "drop"
+  ) %>%
+  group_by(region) %>%
+  mutate(
+    p_adj = p.adjust(p_value, method = "BH"),
+    log2FC = log2((mean_LC + 1e-6) / (mean_HC + 1e-6))
+  ) %>%
+  arrange(region, p_value)
+
+print(kw_top5_by_region, n = 50)
+# if there is significant
+sig_phylum_region <- kw_top5_by_region %>% filter(p_adj < 0.05)
+print(sig_phylum_region)
+
+# Phylum Level
+result_2 = plot_taxrank_loop(S16_rel, tax_levels = c("Phylum"), top_n = NULL, outdir = outdir, by_region = FALSE)
+result_2$data[order(result_2$data$Abundance, decreasing = TRUE)[1:19], ]
+result_2$data %>%
+  group_by(status) %>%
+  arrange(desc(Abundance)) %>%
+  slice_head(n = 5) %>%
+  mutate(Abundance = Abundance * 100)
+
+# top 5
+top5_HC <- result_2$data %>%
+  filter(status == "HC") %>%
+  arrange(desc(Abundance)) %>%
+  slice_head(n = 5) %>%
+  pull(Phylum)
+
+top5_LC <- result_2$data %>%
+  filter(status == "LC") %>%
+  arrange(desc(Abundance)) %>%
+  slice_head(n = 5) %>%
+  pull(Phylum)
+# top5 ( remove reduance)
+top5_union <- unique(c(top5_HC, top5_LC))
+top5_union  
+# filter the data
+df_top5 <- df_genus %>%
+  filter(Phylum %in% top5_union)
+
+kw_top5 <- df_top5 %>%
+  group_by(Phylum) %>%
+  summarise(
+    mean_HC = mean(Abundance[status == "HC"], na.rm = TRUE),
+    mean_LC = mean(Abundance[status == "LC"], na.rm = TRUE),
+    p_value = tryCatch(
+      kruskal.test(Abundance ~ status, data = cur_data())$p.value,
+      error = function(e) NA
+    )
+  ) %>%
+  mutate(
+    p_adj = p.adjust(p_value, method = "BH"),
+    log2FC = log2((mean_LC + 1e-6) / (mean_HC + 1e-6))
+  ) %>%
+  arrange(p_value)
+
+print(kw_top5)
+
+# KW Test for Top 5 Phyla by Region 
+kw_top5_by_region <- df_top5 %>%
+  group_by(region, Phylum) %>%
+  summarise(
+    mean_HC = mean(Abundance[status == "HC"], na.rm = TRUE),
+    mean_LC = mean(Abundance[status == "LC"], na.rm = TRUE),
+    p_value = tryCatch(
+      kruskal.test(Abundance ~ status, data = cur_data())$p.value,
+      error = function(e) NA
+    ),
+    .groups = "drop"
+  ) %>%
+  group_by(region) %>%
+  mutate(
+    p_adj = p.adjust(p_value, method = "BH"),
+    log2FC = log2((mean_LC + 1e-6) / (mean_HC + 1e-6))
+  ) %>%
+  arrange(region, p_value)
+
+print(kw_top5_by_region, n = 50)
+# try to 
+sig_phylum_region <- kw_top5_by_region %>% filter(p_adj < 0.05)
+print(sig_phylum_region)
+
+df_top5
+
+# 生成门水平数据框
+ps_phylum <- tax_glom(S16_rel, taxrank = "Phylum", NArm = FALSE)
+df_phylum <- psmelt(ps_phylum)
+# 然后再看Spirochaetota
+df_phylum %>%
+  filter(Phylum == "Spirochaetota") %>%
+  group_by(status, region) %>%
+  summarise(
+    n_total = n(),
+    n_nonzero = sum(Abundance > 0),
+    mean_abund = mean(Abundance),
+    .groups = "drop"
+  )
+# 看Spirochaetota在各样本的实际分布
+df_phylum %>%
+  filter(Phylum == "Spirochaetota") %>%
+  select(Sample, status, region, Abundance) %>%
+  arrange(region, status) %>%
+  print(n = 50)
+# 看每组有多少个非零样本
+df_phylum %>%
+  filter(Phylum == "Spirochaetota") %>%
+  group_by(status, region) %>%
+  summarise(
+    n_total = n(),
+    n_nonzero = sum(Abundance > 0),
+    mean_abund = mean(Abundance),
+    .groups = "drop"
+  )
+
+```
+
+
+```{r relative abundance barplot}
+plot_taxrank_loop <- function(physeq_rel, tax_levels, top_n = NULL, 
+                               by_region = FALSE, individual = FALSE, outdir) {
+  for (rank in tax_levels) {
+    ps_glom  <- tax_glom(physeq_rel, taxrank = rank, NArm = FALSE)
+    if (is.null(top_n)) {
+      top_taxa <- names(sort(taxa_sums(ps_glom), decreasing = TRUE))
+    } else {
+      top_taxa <- names(sort(taxa_sums(ps_glom), decreasing = TRUE))[1:top_n]
+    }
+    ps_top <- prune_taxa(top_taxa, ps_glom)
+    df     <- psmelt(ps_top)
+    
+    meta_tmp <- data.frame(sample_data(physeq_rel))
+    df$Sample <- meta_tmp[df$Sample, "user.id"]
+    n_taxa <- length(top_taxa)
+    if (individual) {
+      # based on status and region
+      df_plot <- df
+      x_var   <- "Sample"
+      facet   <- facet_grid(~ status + region, scales = "free_x", space = "free")
+      suffix  <- "_individual"
+      width   <- 20
+      
+    } else if (by_region) {
+      df_plot <- aggregate(
+        as.formula(paste("Abundance ~ status + region +", rank)),
+        data = df, FUN = mean
+      )
+      x_var  <- "region"
+      facet  <- facet_grid(~ status)
+      suffix <- "_by_region"
+      width  <- 14
+      
+    } else {
+      df_plot <- aggregate(
+        as.formula(paste("Abundance ~ status +", rank)),
+        data = df, FUN = mean
+      )
+      x_var  <- "status"
+      facet  <- NULL
+      suffix <- ""
+      width  <- 8
+    }
+    
+    p <- ggplot(df_plot, aes(x = .data[[x_var]], y = Abundance, fill = .data[[rank]])) +
+      geom_bar(stat = "identity") +
+      facet +
+      scale_fill_manual(values = colorRampPalette(brewer.pal(12, "Paired"))(n_taxa)) +
+      labs(
+        y    = "Relative Abundance",
+        x    = "",
+        fill = rank
+      ) +
+      guides(fill = guide_legend(ncol = 2)) +
+      theme_bw() +
+      theme(
+        axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1, size = 12, face = "bold"),
+        axis.text.y  = element_text(size = 14, face = "bold"),
+        axis.title.y = element_text(size = 14, face = "bold"),
+        axis.title.x = element_text(size = 14, face = "bold"),
+        strip.text   = element_text(size = 14, face = "bold"),
+        legend.text  = element_text(size = 12),
+        plot.title   = element_text(size = 14, face = "bold")
+      )
+    
+    ggsave(
+      filename = paste0(outdir, "barplot_", tolower(rank), suffix, ".pdf"),
+      plot     = p,
+      width    = width,
+      height   = width * 0.6
+    )
+    
+    message("Saved: barplot_", tolower(rank), suffix, ".pdf")
+  }
+  return(p)
+}
+
+
+plot_taxrank_loop(S16_rel, tax_levels = c("Phylum"), top_n = NULL, outdir = outdir, by_region = FALSE)
+plot_taxrank_loop(S16_rel, tax_levels = c("Phylum"), top_n = NULL, outdir = outdir, by_region = TRUE)
+plot_taxrank_loop(S16_rel, tax_levels = c("Family"), top_n = 20,   outdir = outdir, by_region = FALSE)
+plot_taxrank_loop(S16_rel, tax_levels = c("Family"), top_n = 20,   outdir = outdir, by_region = TRUE)
+plot_taxrank_loop(S16_rel, tax_levels = c("Genus"),  top_n = 20,   outdir = outdir, by_region = FALSE)
+plot_taxrank_loop(S16_rel, tax_levels = c("Genus"),  top_n = 20,   outdir = outdir, by_region = TRUE)
+
+plot_taxrank_loop(S16_rel, tax_levels = c("Phylum"), top_n = NULL, outdir = outdir, individual = TRUE)
+plot_taxrank_loop(S16_rel, tax_levels = c("Family"), top_n = 20,   outdir = outdir, individual = TRUE)
+plot_taxrank_loop(S16_rel, tax_levels = c("Genus"),  top_n = 20,   outdir = outdir, individual = TRUE)
+
+```
+
+
+```{r filter the ASV and normalization ASV using clr} 
+library(zCompositions)
+##### filter the ASV without phylum level
+cat("ASV before phylum:", ntaxa(S16), "\n")
+S16_filtered <- subset_taxa(S16, !is.na(Phylum) & Phylum != "" & Phylum != "__")
+cat("ASV after phylum:", ntaxa(S16_filtered), "\n")
+
+# centered log-ratio (CLR) transformation
+# replace zeros in the OTU tables using the multiplicative replacement method
+S16_rep_zeros <- S16_filtered
+otu_table(S16_rep_zeros) <- otu_table(as.matrix(cmultRepl(otu_table(S16_filtered), 
+                        method = 'SQ',z.warning = 1,z.delete = FALSE)),taxa_are_rows = TRUE)
+# apply centered log-ratio (CLR) transformation to the ASV tables
+S16_clr <- microbiome::transform(S16_rep_zeros, transform = 'clr', target = 'OTU')
+
+```
+
+(A) Comparison of ASV richness among groups (HC, LC) based on the unfileter asv, only remove the singletons
+
+```{r alpha diversity }
+
+library(phyloseq)
+library(ggplot2)
+library(ggsignif)
+library(vegan)
+library(scales)
+library(picante)
+# Calculate alpha diversity from raw counts (S16, not CLR transformed)
+alpha_div <- estimate_richness(S16 , measures = c("Observed", "Chao1", "Shannon", "Simpson", "InvSimpson"))
+# Faith's PD 
+asv_df <- as.data.frame(t(otu_table(S16)))
+tree   <- phy_tree(S16)
+pd_result <- pd(asv_df, tree, include.root = TRUE)
+# merge the Faith's PD  result into the alpha-diversity table
+alpha_div$faith_pd <- pd_result$PD[match(rownames(alpha_div), rownames(pd_result))]
+# mapping the metadata
+# Add metadata
+alpha_div$sample_id <- rownames(alpha_div)
+alpha_div$status <- sample_data(S16)$status
+alpha_div$region <- sample_data(S16)$region
+alpha_div$group <- sample_data(S16)$group
+# Check
+head(alpha_div)
+# plot based on status ====
+plot_alpha <- function(data, metric, title, ylab, 
+                       save_path = "/Users/wenxia.ren/Documents/16SrRNA/figures/") {
+  p <- ggplot(data, aes(x = status, y = .data[[metric]], color = status)) +
+    geom_boxplot(outlier.shape = NA, alpha = 0.7, width = 0.3) +
+    geom_jitter(width = 0.2, size = 2, alpha = 0.8) +
+    stat_compare_means(
+      method = "wilcox.test",
+      label  = "p.format",
+      label.x = 1.5,
+      label.y = max(data[[metric]], na.rm = TRUE) * 1.05,
+      size = 5,
+      face = "bold"
+    ) +
+    scale_color_manual(values = c("HC" = "lightblue", "LC" = "indianred1")) +
+    labs(x = "", y = ylab) +
+    theme_bw() +
+    theme(
+      legend.position = "none",
+      axis.text.x = element_text(size = 14, face = "bold"),
+      axis.text.y = element_text(size = 14, face = "bold"),
+      strip.text = element_text(size = 14,face = "bold"),
+      axis.title.y = element_text(size = 14, face = "bold"),  
+      axis.title.x = element_text(size = 14, face = "bold"),  
+  
+    )
+  ggsave(
+      filename = paste0(save_path, metric, "_status.pdf"),
+      plot     = p,
+      width    = 3,
+      height   = 5
+  )
+  return(p)
+}
+# plot one by one
+p_shannon  <- plot_alpha(alpha_div, "Shannon", "Shannon Diversity", "Shannon Index")
+p_shannon_1 = p_shannon + plot_annotation(title = "Alpha diversity",theme = theme(plot.title = element_text(size = 14, face = "bold", hjust = 0.5)))
+ggsave(filename = paste0("/Users/wenxia.ren/Documents/16SrRNA/figures/Shannon_status.pdf"),
+  plot     = p_shannon_1, width= 3,height   = 5)
+
+
+
+p_observed <- plot_alpha(alpha_div, "Observed", "Observed Features", "Observed ASVs")
+#p_chao1    <- plot_alpha(alpha_div, "Chao1",    "Chao1 Richness", "Chao1 Index")
+p_faithpd  <- plot_alpha(alpha_div, "faith_pd", "Faith's Phylogenetic Diversity", "Faith PD")
+# layout of the plot
+alpha_status1 = (p_shannon + p_observed + p_faithpd) +
+  plot_annotation(title = "Alpha diversity: HC vs LC",theme = theme(plot.title = element_text(size = 12, face = "bold")))
+alpha_status1
+ggsave(
+  filename = paste0("/Users/wenxia.ren/Documents/16SrRNA/figures/Shannon_Observed_features_Faith.pdf"),
+  plot     = alpha_status1,
+  width    = 8,
+  height   = 8
+)
+
+############################################################# extract detailed data ############################################################ 
+metrics <- c("Shannon", "Observed", "faith_pd")
+for (metric in metrics) {
+  cat("\n====", metric, "====\n")
+  # Wilcoxon teste
+  test_result <- wilcox.test(
+    alpha_div[[metric]][alpha_div$status == "HC"],
+    alpha_div[[metric]][alpha_div$status == "LC"]
+  )
+  # summary
+  summary_stats <- alpha_div %>%
+    group_by(status) %>%
+    summarise(
+      mean   = mean(.data[[metric]], na.rm = TRUE),
+      median = median(.data[[metric]], na.rm = TRUE),
+      sd     = sd(.data[[metric]], na.rm = TRUE),
+      .groups = "drop"
+    )
+  print(summary_stats)
+  cat("W =", test_result$statistic, "\n")
+  cat("p-value =", test_result$p.value, "\n")
+}
+alpha_div %>%
+  group_by(status) %>%
+  summarise(
+    Shannon_median  = median(Shannon, na.rm = TRUE),
+    Observed_median = median(Observed, na.rm = TRUE),
+    FaithPD_median  = median(faith_pd, na.rm = TRUE)
+  )
+
+############################################################ seperated by region and status ############################################################ 
+# plot based on status and region 
+plot_alpha_status_region <- function(data, metric, title, ylab, 
+                       save_path = "/Users/wenxia.ren/Documents/16SrRNA/figures/") {
+  p <- ggplot(data, aes(x = status, y = .data[[metric]], color = status)) +
+    geom_boxplot(outlier.shape = NA, alpha = 0.7, width = 0.3) +
+    geom_jitter(width = 0.2, size = 2, alpha = 0.8) +
+    stat_compare_means(
+      method = "wilcox.test",
+      label  = "p.format",
+      label.x = 1.5,
+      label.y = max(data[[metric]], na.rm = TRUE) * 1.05,
+      size = 4,
+      face = "bold"
+    ) +
+    scale_color_manual(values = c("HC" = "lightblue", "LC" = "indianred1")) +
+    facet_wrap(~ region) +
+    labs(x = "", y = ylab) +
+    theme_bw() +
+    theme(
+      legend.position = "none",
+      axis.text  = element_text(size = 14,face = "bold"),
+      strip.text = element_text(size = 14),
+      axis.title.y = element_text(size = 14, face = "bold"),  
+      axis.title.x = element_text(size = 14, face = "bold"),  
+  
+    )
+  ggsave(
+      filename = paste0(outdir, metric, "_status_region.pdf"),
+      plot     = p,
+      width    = 9,
+      height   = 5
+  )
+  return(p)
+}
+p_shannon_status_region  <- plot_alpha_status_region(alpha_div, "Shannon", "Shannon Diversity", "Shannon Index")
+p_observed_status_region  <- plot_alpha_status_region(alpha_div, "Observed", "Observed Features", "Observed ASVs")
+p_faithpd_status_region  <- plot_alpha_status_region(alpha_div, "faith_pd", "Faith's Phylogenetic Diversity", "Faith PD")
+alpha_status_region = (p_shannon_status_region  + p_observed_status_region + p_faithpd_status_region ) +
+  plot_annotation(
+    title = "Alpha diversity: HC vs LC",
+    theme = theme(plot.title = element_text(size = 12, face = "bold"))
+  )
+alpha_status_region
+ggsave(
+  filename = paste0("/Users/wenxia.ren/Documents/16SrRNA/figures/Shannon_Observed_features_Faith_3_regions.pdf"),
+  plot     = alpha_status_region,
+  width    = 12,
+  height   = 8
+)
+```
+
+(B) Beta diversity analysis showing ASV compositional structure differences between group using PCoA (Principal Coordinate Analysis)
+
+```{r Aitchison_PCoA}
+library(vegan)
+library(ggplot2)
+library(patchwork)
+#
+clr_mat <- t(otu_table(S16_clr))
+aitchison_dist <- vegdist(clr_mat, method = "euclidean")
+aitchison_pcoa <- ordinate(S16_clr, method = "PCoA", distance = aitchison_dist)
+# extract data 
+eig <- aitchison_pcoa$values$Eigenvalues
+pct1 <- round(100 * eig[1] / sum(eig[eig > 0]), 1)
+pct2 <- round(100 * eig[2] / sum(eig[eig > 0]), 1)
+# plot
+p_pcoa <- plot_ordination(S16_clr, aitchison_pcoa, color = "status", shape = "region") +
+    stat_ellipse(aes(group = status,color = status), linetype = "solid", level = 0.95) +
+    scale_color_manual(values = c("HC" = "lightblue", "LC" = "indianred1")) +
+    scale_shape_manual(values = c("Cecum" = 16, "Ileum" = 17, "Sigmoid" = 15)) +
+    geom_vline(xintercept = 0, linetype = "dotted", color = "grey50") +
+    geom_hline(yintercept = 0, linetype = "dotted", color = "grey50") +
+    labs(
+        x = paste0("PCoA, axis 1 - ", pct1, "%"),
+        y = paste0("PCoA, axis 2 - ", pct2, "%")
+    ) +
+    theme_bw() +
+    theme(
+        plot.title   = element_text(size = 14, face = "bold"),
+        axis.title   = element_text(size = 14, face = "bold"),
+        axis.text    = element_text(size = 14, face = "bold"),
+        legend.title = element_text(size = 12, face = "bold"),
+        legend.text  = element_text(size = 12, face = "bold"),
+    )
+p_pcoa
+ggsave(filename = "/Users/wenxia.ren/Documents/16SrRNA/figures/Aitchison_PCoA.pdf",
+      plot= p_pcoa, width= 8,height= 6)
+```
+
+```{r Aitchison_PCoA per region}
+regions <- c("Cecum", "Ileum", "Sigmoid")
+pcoa_plots <- list()
+shape_map <- c("Cecum" = 16, "Ileum" = 17, "Sigmoid" = 15)
+for (reg in regions) {
+  
+  ps_r   <- subset_samples(S16_clr, region == reg)
+  clr_r  <- t(otu_table(ps_r))
+  dist_r <- vegdist(clr_r, method = "euclidean")
+  pcoa_r <- ordinate(ps_r, method = "PCoA", distance = dist_r)
+  
+  eig_r <- pcoa_r$values$Eigenvalues
+  p1    <- round(100 * eig_r[1] / sum(eig_r[eig_r > 0]), 1)
+  p2    <- round(100 * eig_r[2] / sum(eig_r[eig_r > 0]), 1)
+  
+  meta_r <- data.frame(sample_data(ps_r))
+  perm_r <- adonis2(dist_r ~ status, data = meta_r, permutations = 999)
+  r2     <- round(perm_r$R2[1] * 100, 1)
+  pval   <- round(perm_r$`Pr(>F)`[1], 3)
+  
+  df_r        <- plot_ordination(ps_r, pcoa_r, justDF = TRUE)
+  df_r$status <- factor(df_r$status, levels = c("HC", "LC"))
+  
+  plot_title <- paste0(reg, "\nR²=", r2, "%, p=", pval)
+  
+  x_lab      <- paste0("PCoA, axis 1 - ", p1, "%")
+  y_lab      <- paste0("PCoA, axis 2 - ", p2, "%")
+  
+  p <- ggplot(df_r, aes(x = Axis.1, y = Axis.2, color = status)) +
+    geom_point(size = 3, alpha = 0.8, shape = shape_map[reg]) +
+    stat_ellipse(aes(group = status, color = status),linetype = "solid", level = 0.95) +
+    scale_color_manual(values = c("HC" = "lightblue", "LC" = "indianred1"),name = "Status") +
+    geom_vline(xintercept = 0, linetype = "dotted", color = "grey50") +
+    geom_hline(yintercept = 0, linetype = "dotted", color = "grey50") +
+
+    labs(title = plot_title, x = x_lab, y = y_lab) +
+    theme_bw() +
+    theme(
+      plot.title      = element_text(size = 14, face = "bold", hjust = 0.5),
+      axis.title      = element_text(size = 14, face = "bold"),
+      axis.text       = element_text(size = 14, face = "bold"),
+      legend.position = "right",
+      legend.text  = element_text(size = 12), 
+      legend.title = element_text(size = 12, face = "bold")
+    )
+  
+   ggsave(
+    paste0(outdir, "Aitchison_PCoA_", reg, ".pdf"),
+    plot   = p,
+    width  = 8,
+    height = 6
+  )
+  cat("Saved:", reg, "\n")
+  
+  pcoa_plots[[reg]] <- p
+  
+  
+}
+
+pcoa_plots[["Cecum"]]
+pcoa_plots[["Ileum"]]
+pcoa_plots[["Sigmoid"]]
+
+p_region_all <- (pcoa_plots[["Cecum"]] / pcoa_plots[["Ileum"]] / pcoa_plots[["Sigmoid"]]) +
+  plot_annotation(
+    title = "PCoA with Aitchison distances",
+    theme = theme(plot.title = element_text(size = 12, face = "bold"))
+  )
+
+p_region_all
+
+ggsave(paste0(outdir, "Aitchison_PCoA_per_region.pdf"),
+       p_region_all, width = 6, height = 18)
+
+
+
+
+
+```
+
+
+```{r Aitchison_PCoA per region}
+
+pcoa_plots <- list()
+permdisp_plots <- list()
+for (reg in regions) {
+  ps_r   <- subset_samples(S16_clr, region == reg)
+  clr_r  <- t(otu_table(ps_r))
+  dist_r <- vegdist(clr_r, method = "euclidean")
+  pcoa_r <- ordinate(ps_r, method = "PCoA", distance = dist_r)
+  
+  eig_r <- pcoa_r$values$Eigenvalues
+  p1    <- round(100 * eig_r[1] / sum(eig_r[eig_r > 0]), 1)
+  p2    <- round(100 * eig_r[2] / sum(eig_r[eig_r > 0]), 1)
+  
+  meta_r <- data.frame(sample_data(ps_r))
+  
+  # PERMANOVA
+  set.seed(1)
+  perm_r <- adonis2(dist_r ~ status, data = meta_r, permutations = 999)
+  r2     <- round(perm_r$R2[1] * 100, 1)
+  pval   <- round(perm_r$`Pr(>F)`[1], 3)
+  
+  # PERMDISP
+  permdisp_r <- betadisper(dist_r, meta_r$status)
+  permdisp_p <- permutest(permdisp_r, permutations = 999)
+  disp_pval  <- round(permdisp_p$tab$`Pr(>F)`[1], 3)
+  
+  cat("Region:", reg, "\n")
+  cat("  PERMANOVA: R²=", r2, "%, p=", pval, "\n")
+  cat("  PERMDISP:  p=", disp_pval, "\n\n")
+  
+  # PCoA
+  df_r        <- plot_ordination(ps_r, pcoa_r, justDF = TRUE)
+  df_r$status <- factor(df_r$status, levels = c("HC", "LC"))
+  
+  plot_title <- reg
+  x_lab      <- paste0("PCoA, axis 2 - ", p2, "%")
+  y_lab      <- paste0("PCoA, axis 2 - ", p2, "%")
+  ############################################## PCoA  #################################################
+  p_pcoa_r <- ggplot(df_r, aes(x = Axis.1, y = Axis.2, color = status)) +
+    geom_point(size = 3, alpha = 0.8) +
+    stat_ellipse(aes(group = status, color = status),
+                 linetype = "solid", level = 0.95) +
+    scale_color_manual(values = c("HC" = "lightblue", "LC" = "indianred1")) +
+    geom_vline(xintercept = 0, linetype = "dotted", color = "grey50") +
+    geom_hline(yintercept = 0, linetype = "dotted", color = "grey50") +
+  
+    labs(title = plot_title, x = x_lab, y = y_lab) +
+    theme_bw() +
+    theme(
+      plot.title      = element_text(size = 12, face = "bold", hjust = 0.5),
+      axis.title      = element_text(size = 12, face = "bold"),
+      axis.text       = element_text(size = 12,face = "bold"),
+      legend.position = "none"
+    )
+  ############################################# PERMDISP #############################################
+  disp_title <- paste0(reg)
+  p_disp_r <- ggplot() +
+    geom_boxplot(
+    aes(x = permdisp_r$group, y = permdisp_r$distances,color = permdisp_r$group),width = 0.3, outlier.shape = NA) +
+    geom_jitter(aes(x = permdisp_r$group, y = permdisp_r$distances,color = permdisp_r$group),width = 0.2, size = 2, alpha = 0.8) +
+    annotate("text", x= 1.5,y = max(permdisp_r$distances) * 1,label = paste0("p = ", disp_pval),hjust = 0.5,vjust = 0,size  = 5,face  = "bold") +
+    scale_color_manual(values = c("HC" = "lightblue", "LC" = "indianred1")) +
+    labs(x = "", y = "Distance to centroid", title = disp_title) +
+    theme_bw() +
+    theme(
+      legend.position = "none",
+      plot.title      = element_text(size = 14, face = "bold", hjust = 0.5),
+      axis.title      = element_text(size = 14, face = "bold"),
+      axis.text       = element_text(size = 14,face = "bold")
+    )
+
+    pcoa_plots[[reg]] <- p_pcoa_r + labs(title = paste0(reg, "\nR²=", r2, "%, p=", pval)) + theme(plot.title = element_text(hjust = 0.5))
+    permdisp_plots[[reg]] <- p_disp_r
+  # 在loop里，p_disp_r画完之后加
+  ggsave(
+    paste0(outdir, "PERMDISP_", reg, ".pdf"),
+    plot   = p_disp_r,
+    width  = 3,
+    height = 5
+  )
+  cat("Saved PERMDISP:", reg, "\n")
+    
+}
+
+# PCoA
+p_pcoa_regions <- pcoa_plots[["Cecum"]] + pcoa_plots[["Ileum"]] + pcoa_plots[["Sigmoid"]] +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+#p_pcoa_regions = p_pcoa_regions + plot_annotation(title = "PCoA with Aitchison distances", theme = theme(plot.title = element_text(size = 12, face = "bold")))
+p_pcoa_regions
+ggsave(paste0(outdir, "Aitchison_PCoA_with_PERMANOVA_per_region.pdf"),p_pcoa_regions, width = 15, height = 5)
+# PERMDISP 
+p_disp_regions <- permdisp_plots[["Cecum"]] + permdisp_plots[["Ileum"]] + permdisp_plots[["Sigmoid"]]
+p_disp_regions
+ggsave(paste0(outdir, "permdisp_per_region.pdf"),p_disp_regions, width = 15, height = 5)
+
+
+```
+
+PERMANOVA analysis revealed significant compositional differences between HC and LC in the cecum (R²=9.1%, p=0.040) and sigmoid colon (R²=8.2%, p=0.016), with a trend observed in the ileum (R²=8.5%, p=0.058). PERMDISP confirmed homogeneity of group dispersions across all three regions (p>0.05), indicating that the observed differences reflect true centroid shifts rather than differences in within-group variability.
+
+```{r PERMANOVA test}
+# metadata
+meta_df <- data.frame(sample_data(S16_clr))
+rownames(meta_df) # the sample-id, P38114_
+labels(aitchison_dist) # the same as above, the sample-id, P38114_
+set.seed(1)
+meta_df$donor_id = meta_df$user.id
+permanova_result <- adonis2(
+    aitchison_dist ~ status,
+    data         = meta_df,
+    strata       = NULL ,
+    permutations = 999
+)
+print(permanova_result)
+# residual explain too much here, but that is normal.
+# PERMANOVA sig: 1) differences between groups or inside groups 
+# inside groups:PERMDISP
+####################
+# no significance from the result of PERMDISP
+permdisp_result <- betadisper(aitchison_dist, meta_df$status)
+#permutest(permdisp_result, permutations = 2000)
+perm_test <- permutest(permdisp_result, permutations = 2000)
+p_val <- round(perm_test$tab["Groups", "Pr(>F)"], 3)
+# plot permdisp 
+p_permdisp <- ggplot() +
+    geom_boxplot(aes(x = permdisp_result$group, y = permdisp_result$distances, color = permdisp_result$group),
+        width = 0.3, outlier.shape = NA) +
+    geom_jitter(aes(x = permdisp_result$group, y = permdisp_result$distances, color = permdisp_result$group),
+        width = 0.2, size = 2, alpha = 0.8) +
+    annotate(
+        "text",
+        x     = 1.5,
+        y     = max(permdisp_result$distances) * 1.05,
+        label = paste0("p = ", p_val),
+        size  = 5,
+        face  = "bold"
+    ) +
+    scale_color_manual(values = c("HC" = "lightblue", "LC" = "indianred1")) +
+    labs(x = "", y = "Distance to centroid",
+         title = "PERMDISP: HC vs LC") +
+    theme_bw() +
+    theme(legend.position = "none",
+          axis.text  = element_text(size = 14,face = "bold",),
+          axis.title = element_text(size = 14, face = "bold"),
+          plot.title = element_text(size = 13, face = "bold", hjust = 0.5))
+p_permdisp
+
+
+ggsave("/Users/wenxia.ren/Documents/16SrRNA/figures/permdisp.pdf", p_permdisp, width = 3, height = 5)
+# save the PERMANOVA result
+write.table(as.data.frame(permanova_result),"/Users/wenxia.ren/Documents/16SrRNA/figures/permanova.txt",sep="\t", quote=FALSE)
+# add PERMANOVA to the PCoA
+new_pcoa2 <- p_pcoa +
+  labs(title = "PCoA with Aitchison distances\nR²=0.0644, p=0.0005") +
+  theme(plot.title = element_text(hjust = 0.5))
+new_pcoa2
+ggsave("/Users/wenxia.ren/Documents/16SrRNA/figures/Aitchison_PCoA_with_PERMANOVA.pdf",
+       new_pcoa2, width = 8, height = 6)
+
+```
+
+
+
+```{r weighted unifrac}
+library(phyloseq)
+library(vegan)
+library(ggplot2)
+
+# 1. 计算 Weighted UniFrac 距离（用原始 counts，不用 CLR）
+wunifrac_dist <- UniFrac(S16_filtered, weighted = TRUE, normalized = TRUE)
+
+# 2. PCoA
+wunifrac_pcoa <- ordinate(S16_filtered, method = "PCoA", distance = wunifrac_dist)
+
+# 3. 提取方差解释比例
+eig  <- wunifrac_pcoa$values$Eigenvalues
+pct1 <- round(100 * eig[1] / sum(eig[eig > 0]), 1)
+pct2 <- round(100 * eig[2] / sum(eig[eig > 0]), 1)
+
+# 先提取 PCoA 坐标
+pcoa_df <- plot_ordination(S16_filtered, wunifrac_pcoa, 
+                            justDF = TRUE)  # ← 只提取数据不画图
+
+p_wunifrac <- ggplot(pcoa_df, aes(x = Axis.1, y = Axis.2, 
+                                   color = status, shape = region)) +
+  geom_point(size = 3, alpha = 0.8) +
+  stat_ellipse(aes(group = status, color = status),
+               linetype = "solid", level = 0.95) +  # ← 不用 inherit.aes = FALSE
+  scale_color_manual(values = c("HC" = "#4DBBD5", "LC" = "#E64B35")) +
+  scale_shape_manual(values = c("cecum" = 16, "ileum" = 17, "sigmoid" = 15)) +
+  geom_vline(xintercept = 0, linetype = "dotted", color = "grey50") +
+  geom_hline(yintercept = 0, linetype = "dotted", color = "grey50") +
+  labs(
+    x = paste0("PCoA1 (", pct1, "%)"),
+    y = paste0("PCoA2 (", pct2, "%)")
+  ) +
+  theme_bw() +
+  theme(
+    axis.title   = element_text(size = 11, face = "bold"),
+    axis.text    = element_text(size = 10),
+    legend.title = element_text(size = 11, face = "bold"),
+    legend.text  = element_text(size = 10)
+  )
+
+p_wunifrac
+
+ggsave(paste0(outdir, "wunifrac_PCoA.pdf"),
+       p_wunifrac, width = 6, height = 5)
+
+# 5. PERMANOVA
+# 确保 meta_df 是普通 data frame 且行名对应样本
+meta_df <- data.frame(sample_data(S16_filtered))
+
+# 确保距离矩阵和 meta_df 行名一致
+all(rownames(meta_df) == labels(wunifrac_dist))  # 应该是 TRUE
+
+# PERMANOVA
+permanova_wunifrac <- adonis2(
+  wunifrac_dist ~ status + region,
+  data         = meta_df,
+  permutations = 2000,
+  by           = "margin"
+)
+print(permanova_wunifrac)
+
+
+
+# 也试试 Unweighted UniFrac
+unifrac_dist <- UniFrac(S16_filtered, weighted = FALSE)
+
+permanova_unweighted <- adonis2(
+  unifrac_dist ~ status + region,
+  data         = meta_df,
+  permutations = 2000,
+  by           = "margin"
+)
+print(permanova_unweighted)
+
+
+
+
+
+
+# ====  Unweighted UniFrac PCoA ====
+unifrac_pcoa <- ordinate(S16_filtered, method = "PCoA", distance = unifrac_dist)
+
+eig  <- unifrac_pcoa$values$Eigenvalues
+pct1 <- round(100 * eig[1] / sum(eig[eig > 0]), 1)
+pct2 <- round(100 * eig[2] / sum(eig[eig > 0]), 1)
+
+pcoa_df_unweighted <- plot_ordination(S16_filtered, unifrac_pcoa, justDF = TRUE)
+
+p_unifrac <- ggplot(pcoa_df_unweighted, 
+                    aes(x = Axis.1, y = Axis.2, color = status, shape = region)) +
+  geom_point(size = 3, alpha = 0.8) +
+  stat_ellipse(aes(group = status, color = status),
+               linetype = "solid", level = 0.95) +
+  scale_color_manual(values = c("HC" = "#4DBBD5", "LC" = "#E64B35")) +
+  scale_shape_manual(values = c("cecum" = 16, "ileum" = 17, "sigmoid" = 15)) +
+  geom_vline(xintercept = 0, linetype = "dotted", color = "grey50") +
+  geom_hline(yintercept = 0, linetype = "dotted", color = "grey50") +
+  labs(
+    title = paste0("Unweighted UniFrac\nPERMANOVA: R²=4.1%, p=0.013"),
+    x     = paste0("PCoA1 (", pct1, "%)"),
+    y     = paste0("PCoA2 (", pct2, "%)")
+  ) +
+  theme_bw() +
+  theme(
+    plot.title   = element_text(size = 11, face = "bold", hjust = 0.5),
+    axis.title   = element_text(size = 11, face = "bold"),
+    axis.text    = element_text(size = 10),
+    legend.title = element_text(size = 11, face = "bold"),
+    legend.text  = element_text(size = 10)
+  )
+
+# ==== Weighted UniFrac PCoA ====
+wunifrac_pcoa <- ordinate(S16_filtered, method = "PCoA", distance = wunifrac_dist)
+
+eig  <- wunifrac_pcoa$values$Eigenvalues
+pct1 <- round(100 * eig[1] / sum(eig[eig > 0]), 1)
+pct2 <- round(100 * eig[2] / sum(eig[eig > 0]), 1)
+
+pcoa_df_weighted <- plot_ordination(S16_filtered, wunifrac_pcoa, justDF = TRUE)
+
+p_wunifrac <- ggplot(pcoa_df_weighted,
+                     aes(x = Axis.1, y = Axis.2, color = status, shape = region)) +
+  geom_point(size = 3, alpha = 0.8) +
+  stat_ellipse(aes(group = status, color = status),
+               linetype = "solid", level = 0.95) +
+  scale_color_manual(values = c("HC" = "#4DBBD5", "LC" = "#E64B35")) +
+  scale_shape_manual(values = c("cecum" = 16, "ileum" = 17, "sigmoid" = 15)) +
+  geom_vline(xintercept = 0, linetype = "dotted", color = "grey50") +
+  geom_hline(yintercept = 0, linetype = "dotted", color = "grey50") +
+  labs(
+    title = paste0("Weighted UniFrac\nPERMANOVA: R²=1.4%, p=0.563"),
+    x     = paste0("PCoA1 (", pct1, "%)"),
+    y     = paste0("PCoA2 (", pct2, "%)")
+  ) +
+  theme_bw() +
+  theme(
+    plot.title   = element_text(size = 11, face = "bold", hjust = 0.5),
+    axis.title   = element_text(size = 11, face = "bold"),
+    axis.text    = element_text(size = 10),
+    legend.title = element_text(size = 11, face = "bold"),
+    legend.text  = element_text(size = 10)
+  )
+
+# ==== 三图拼在一起 ====
+library(patchwork)
+p_beta_all <- new_pcoa2 + p_unifrac + p_wunifrac +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+
+p_beta_all
+
+ggsave(
+  filename = paste0(outdir, "beta_diversity_all.pdf"),
+  plot     = p_beta_all,
+  width    = 18,
+  height   = 6
+)
+
+
+
+```
+
+```{r weighted unifrac}
+
+
+# ==== UniFrac per region ====
+
+regions <- c("cecum", "ileum", "sigmoid")
+
+unifrac_region_plots   <- list()
+wunifrac_region_plots  <- list()
+
+for (reg in regions) {
+  
+  ps_r <- subset_samples(S16_filtered, region == reg)
+  
+  # 计算距离
+  wunifrac_r <- UniFrac(ps_r, weighted = TRUE,  normalized = TRUE)
+  unifrac_r  <- UniFrac(ps_r, weighted = FALSE)
+  
+  # PERMANOVA
+  meta_r <- data.frame(sample_data(ps_r))
+  set.seed(1)
+  perm_w  <- adonis2(wunifrac_r ~ status, data = meta_r, permutations = 2000)
+  perm_uw <- adonis2(unifrac_r  ~ status, data = meta_r, permutations = 2000)
+  
+  r2_w    <- round(perm_w$R2[1]  * 100, 1)
+  pval_w  <- round(perm_w$`Pr(>F)`[1],  3)
+  r2_uw   <- round(perm_uw$R2[1] * 100, 1)
+  pval_uw <- round(perm_uw$`Pr(>F)`[1], 3)
+  
+  cat("Region:", reg, "\n")
+  cat("  Weighted UniFrac:   R²=", r2_w,  "%, p=", pval_w,  "\n")
+  cat("  Unweighted UniFrac: R²=", r2_uw, "%, p=", pval_uw, "\n\n")
+  
+  # PCoA
+  pcoa_w  <- ordinate(ps_r, method = "PCoA", distance = wunifrac_r)
+  pcoa_uw <- ordinate(ps_r, method = "PCoA", distance = unifrac_r)
+  
+  get_pct <- function(pcoa_obj) {
+    eig <- pcoa_obj$values$Eigenvalues
+    p1  <- round(100 * eig[1] / sum(eig[eig > 0]), 1)
+    p2  <- round(100 * eig[2] / sum(eig[eig > 0]), 1)
+    list(p1 = p1, p2 = p2)
+  }
+  
+  pct_w  <- get_pct(pcoa_w)
+  pct_uw <- get_pct(pcoa_uw)
+  
+  df_w  <- plot_ordination(ps_r, pcoa_w,  justDF = TRUE)
+  df_uw <- plot_ordination(ps_r, pcoa_uw, justDF = TRUE)
+  
+  # 画图函数
+  make_plot <- function(df, p1, p2, r2, pval, title) {
+    annot  <- paste0("R²=", r2, "%, p=", pval)
+    ggplot(df, aes(x = Axis.1, y = Axis.2, color = status)) +
+      geom_point(size = 3, alpha = 0.8) +
+      stat_ellipse(aes(group = status, color = status),
+                   linetype = "solid", level = 0.95) +
+      scale_color_manual(values = c("HC" = "#4DBBD5", "LC" = "#E64B35")) +
+      geom_vline(xintercept = 0, linetype = "dotted", color = "grey50") +
+      geom_hline(yintercept = 0, linetype = "dotted", color = "grey50") +
+      annotate("text", x = Inf, y = Inf, label = annot,
+               hjust = 1.1, vjust = 1.5, size = 3.5) +
+      labs(
+        title = title,
+        x     = paste0("PCoA1 (", p1, "%)"),
+        y     = paste0("PCoA2 (", p2, "%)")
+      ) +
+      theme_bw() +
+      theme(
+        plot.title      = element_text(size = 11, face = "bold", hjust = 0.5),
+        axis.title      = element_text(size = 10, face = "bold"),
+        axis.text       = element_text(size = 9),
+        legend.position = "none"
+      )
+  }
+  
+  wunifrac_region_plots[[reg]] <- make_plot(
+    df_w,  pct_w$p1,  pct_w$p2,  r2_w,  pval_w,
+    paste0("Weighted UniFrac\n", toupper(reg))
+  )
+  
+  unifrac_region_plots[[reg]] <- make_plot(
+    df_uw, pct_uw$p1, pct_uw$p2, r2_uw, pval_uw,
+    paste0("Unweighted UniFrac\n", toupper(reg))
+  )
+}
+
+# ==== 拼图 ====
+# 第一行：Unweighted UniFrac
+p_uw_row <- unifrac_region_plots[["cecum"]] + 
+            unifrac_region_plots[["ileum"]] + 
+            unifrac_region_plots[["sigmoid"]]
+
+# 第二行：Weighted UniFrac
+p_w_row  <- wunifrac_region_plots[["cecum"]] + 
+            wunifrac_region_plots[["ileum"]] + 
+            wunifrac_region_plots[["sigmoid"]]
+
+p_unifrac_regions <- p_uw_row / p_w_row +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+
+p_unifrac_regions
+
+ggsave(
+  paste0(outdir, "unifrac_per_region.pdf"),
+  p_unifrac_regions,
+  width  = 15,
+  height = 10
+)
+
+
+```
+None of the region-specific comparisons reached statistical significance.
+The main reason is insufficient statistical power. Each region contains only ~15 samples (HC ~9, LC ~6), which is too few to detect small effect sizes (R²=5-8%) with UniFrac-based methods. Aitchison distance is more sensitive because CLR transformation better handles the sparsity of compositional data.
+What does PCoA1 explaining 65–76% mean in Weighted UniFrac?
+This indicates that one or two dominant taxa (likely Bacillota or Bacteroidota) drive the majority of the variance. Since both HC and LC share the same dominant taxa at similar abundances, the two groups are not separated along this axis — consistent with Weighted UniFrac being non-significant at the whole-dataset level as well
+
+Long COVID gut microbiota alterations are driven by:
+✅ Overall compositional structure shifts (Aitchison significant)
+✅ Changes in microbial presence/absence (Unweighted significant at full dataset)
+❌ Shifts in dominant taxon abundance (Weighted not significant)
+❌ Region-specific phylogenetic differences (underpowered at n~15 per region)
+
+
+These region-specific UniFrac plots are best placed in the Supplementary Materials as supporting evidence, while the main figures should focus on Aitchison PCoA which shows the clearest and most statistically robust signal
+
+
+# https://microbiome.github.io/tutorials/Core.html
+
+```{r ASV distribution under different prevalence and relative abundance based on S16_rel }
+
+library(reshape2)
+# preview 
+# samples
+nsamples(S16_rel) # 45 samples
+# ASV 
+ntaxa(S16_rel) # 2741 taxas
+# relative abundance
+summary(as.vector(otu_table(S16_rel)))
+#    Min.   1st Qu.    Median      Mean   3rd Qu.      Max. 
+#  0.0000000 0.0000000 0.0000000 0.0003648 0.0000000 0.6517239 
+det <- c(0, 0.001, 0.005, 0.01, 0.05, 0.1) # det: relative abundance
+# the minimum prevalence: 1/45 = 0.0222,set as the minimum
+prevalences <- c(0.02,0.1, 0.3, 0.5, 0.7,0.9)
+# build empty matrix
+core_mat <- matrix(NA, nrow = length(det), ncol = length(prevalences))
+rownames(core_mat) <- det
+colnames(core_mat) <- prevalences
+# cal the core size udner each combination of the prevalences and relative abundance
+for (i in seq_along(det)) {
+  for (j in seq_along(prevalences)) {
+    core_mat[i, j] <- tryCatch({
+      ntaxa(core(S16_rel,
+                 detection  = det[i],
+                 prevalence = prevalences[j]))
+    }, error = function(e) 0)
+  }
+}
+# convert format
+core_df <- melt(core_mat, varnames = c("Detection", "Prevalence"), value.name = "Core_size")
+# plot heatmap
+p_core <- ggplot(core_df, aes(x = factor(Detection), y = factor(Prevalence), fill = Core_size)) +
+  geom_tile(color = "white", linewidth = 0.5) +
+  geom_text(aes(label = Core_size), size = 3.5, fontface = "bold") +
+  scale_fill_gradient(low = "white",high= "#E64B35",name= "Number of ASVs") +
+  scale_x_discrete(labels = paste0(det * 100)) +
+  scale_y_discrete(labels = paste0(prevalences * 100)) +
+  labs(x = "Relative Abundance (%)",y = "Prevalence (%)") +
+  theme_bw(base_size = 12) +
+  theme(
+    axis.text.x      = element_text(angle = 45, hjust = 1, size = 10, face = "bold"),
+    axis.text.y      = element_text(size = 12, face = "bold"),
+    axis.title       = element_text(size = 12, face = "bold"),
+    legend.title     = element_text(size = 12, face = "bold"),
+    legend.text      = element_text(size = 10),
+    legend.position  = "right",
+    panel.grid       = element_blank(), 
+    panel.border     = element_rect(color = "black", linewidth = 1)
+  )
+p_core
+ggsave(filename = paste0(outdir, "core_microbiome_heatmap.pdf"),plot= p_core,width= 8,height= 6)
+```
+
+```{r core microbiome analysis on S16_rel }
+############## core microbiome analysis
+# install.packages("devtools")
+# devtools::install_github("microsud/jeevanuDB")
+library(jeevanuDB)
+plot_core_by_status <- function(physeq_rel, status_filter = NULL, taxrank = "Genus",
+                                 min.prevalence = 0.5, outdir) {
+  # 1. subset samples if status_filter is provided
+  if (!is.null(status_filter)) {physeq_rel <- subset_samples(physeq_rel, status =status_filter)}
+  # 2. merge asv based on taxrank level
+  ps_glom <- tax_glom(physeq_rel, taxrank = taxrank, NArm = TRUE)
+  # 3. take taxrank column as taxa names
+  tax_labels <- as.character(tax_table(ps_glom)[, taxrank])
+  tax_labels <- make.unique(tax_labels, sep = "_")
+  taxa_names(ps_glom) <- tax_labels
+  # 4. set thresholds
+  prevalences <- seq(0.02, 1, 0.05)
+  detections  <- round(10^seq(log10(1e-3), log10(1), length = 10), 3)
+  # 5. plot title
+  title_label <- ifelse(
+    is.null(status_filter),
+    paste("Core Microbiome - All samples |", taxrank, "level"),
+    paste("Core Microbiome -", paste(status_filter, collapse = " & "), "|", taxrank, "level")
+  )
+  # 6. plot
+  p <- plot_core(
+    ps_glom,
+    plot.type      = "heatmap",
+    colours        = rev(brewer.pal(5, "RdBu")),
+    prevalences    = prevalences,
+    detections     = detections,
+    min.prevalence = min.prevalence
+  ) +
+    xlab("Detection Threshold (Relative Abundance %)") +
+    ylab("Taxa") +
+    ggtitle(title_label) +
+    scale_x_discrete(labels = paste0(detections * 100)) +
+    theme_bw() +
+    theme(
+      axis.text.x  = element_text(angle = 45, hjust = 1, size = 9),
+      axis.text.y  = element_text(size = 8),
+      axis.title   = element_text(size = 12, face = "bold"),
+      plot.title   = element_text(size = 13, face = "bold")
+    )
+  # 7. save
+  suffix <- ifelse(is.null(status_filter),"all",paste(tolower(status_filter), collapse = "_"))
+  ggsave(filename = paste0(outdir, "core_heatmap_", tolower(taxrank), "_", suffix, ".pdf"),
+    plot= p, width= 10, height= 8)
+  message("Saved: core_heatmap_", tolower(taxrank), "_", suffix, ".pdf")
+  return(p)
+}
+
+
+# all samples, genus level
+plot_core_by_status(S16_rel, status_filter = NULL, taxrank = "Genus", outdir = outdir)
+# HC, genus level
+plot_core_by_status(S16_rel, status_filter = "HC", taxrank = "Genus", outdir = outdir)
+# LC,genus level
+plot_core_by_status(S16_rel, status_filter = "LC", taxrank = "Genus", outdir = outdir)
+
+
+# min.prevalence
+plot_core_by_status(S16_rel, status_filter = "HC", taxrank = "Genus", min.prevalence = 0.5, outdir = outdir)
+plot_core_by_status(S16_rel, status_filter = "LC", taxrank = "Genus", min.prevalence = 0.5, outdir = outdir)
+```
+
+```{r Core Microbiota - venn plot}
+
+library(ggVennDiagram)
+library(microbiome)
+# subset samples
+ps_HC <- subset_samples(S16_rel, status == "HC")
+ps_LC <- subset_samples(S16_rel, status == "LC")
+ps_hc_c <- subset_samples(S16_rel, group == "HC-C")
+ps_lc_c <- subset_samples(S16_rel, group == "LC-C")
+ps_hc_i <- subset_samples(S16_rel, group == "HC-I")
+ps_lc_i <- subset_samples(S16_rel, group == "LC-I")
+ps_hc_s <- subset_samples(S16_rel, group == "HC-S")
+ps_lc_s <- subset_samples(S16_rel, group == "LC-S")
+# extract core members
+core_HC  <- core_members(ps_HC,  detection = 0.001, prevalence = 0.50)
+core_LC  <- core_members(ps_LC,  detection = 0.001, prevalence = 0.50)
+core_hc_c <- core_members(ps_hc_c, detection = 0.001, prevalence = 0.50)
+core_lc_c <- core_members(ps_lc_c, detection = 0.001, prevalence = 0.50)
+core_hc_i <- core_members(ps_hc_i, detection = 0.001, prevalence = 0.50)
+core_lc_i <- core_members(ps_lc_i, detection = 0.001, prevalence = 0.50)
+core_hc_s <- core_members(ps_hc_s, detection = 0.001, prevalence = 0.50)
+core_lc_s <- core_members(ps_lc_s, detection = 0.001, prevalence = 0.50)
+
+
+
+
+
+# Venn diagram indicates the number of ASV between healthy group and longcovid group
+venn_list <- list("HC core" = core_HC,"LC core" = core_LC)
+p_venn <- ggVennDiagram(venn_list,label= "both",label_alpha= 0,edge_size= 0.8) +
+  scale_fill_gradient(low  = "lightblue",high = "indianred1") +
+  scale_color_manual(values = c("black", "black")) +
+  labs(title    = "Core microbiome: HC vs LC",subtitle = "Detection = 0.1%, Prevalence = 50%") +
+  theme(
+    plot.title      = element_text(size = 14, face = "bold", hjust = 0.5),
+    plot.subtitle   = element_text(size = 10, hjust = 0.5, color = "grey40"),
+    legend.position = "none"
+  )
+p_venn
+# print summary
+cat("=== Core microbiome summary ===\n")
+cat("Detection threshold : 0.001 (0.1%)\n")
+cat("Prevalence threshold: 50%\n\n")
+cat("HC core ASVs :", length(core_HC), "\n")
+cat("LC core ASVs :", length(core_LC), "\n")
+cat("Shared:", length(intersect(core_HC, core_LC)), "\n")
+cat("HC only:", length(setdiff(core_HC, core_LC)), "\n")
+cat("LC only:", length(setdiff(core_LC, core_HC)), "\n")
+ggsave(
+  filename = paste0(outdir, "core_venn_HC_LC.pdf"),plot= p_venn,width= 7,height= 6)
+
+
+# UpSet plot for the core ASVs in different groups (HC-Cecum, LC-Cecum, HC-Ileum, LC-Ileum, HC-Sigmoid, LC-Sigmoid)
+library(ComplexHeatmap)
+upset_data_ch <- list(
+  "HC-Cecum"   = core_hc_c,
+  "LC-Cecum"   = core_lc_c,
+  "HC-Ileum"   = core_hc_i,
+  "LC-Ileum"   = core_lc_i,
+  "HC-Sigmoid" = core_hc_s,
+  "LC-Sigmoid" = core_lc_s
+)
+m <- make_comb_mat(upset_data_ch)
+# plot
+hc_color <- "lightblue"  
+lc_color <- "indianred1"  
+row_colors <- c(
+  "HC-Cecum"   = hc_color,
+  "LC-Cecum"   = lc_color,
+  "HC-Ileum"   = hc_color,
+  "LC-Ileum"   = lc_color,
+  "HC-Sigmoid" = hc_color,
+  "LC-Sigmoid" = lc_color
+)
+p <- UpSet(
+  m,
+  set_order  = c("HC-Cecum", "HC-Ileum",
+                 "HC-Sigmoid", "LC-Cecum",
+                 "LC-Ileum", "LC-Sigmoid"),
+  comb_order = order(comb_size(m), decreasing = TRUE),
+  top_annotation = upset_top_annotation(
+    m,
+    add_numbers        = TRUE,
+    numbers_gp         = gpar(fontsize = 9, fontface = "bold"),
+    bar_width          = 0.7,
+    gp                 = gpar(fill = "#444444"),
+    annotation_name_gp = gpar(fontsize = 11, fontface = "bold"),
+    annotation_name_rot = 0,
+    height             = unit(8, "cm")
+  ),
+  right_annotation = upset_right_annotation(
+    m,
+    add_numbers= TRUE,
+    numbers_gp= gpar(fontsize = 9, fontface = "bold"),
+    gp= gpar(fill = row_colors),
+    annotation_name_gp = gpar(fontsize = 11, fontface = "bold"),
+    width= unit(3, "cm")
+  ),
+  pt_size= unit(2.5, "mm"),
+  lwd= 2,
+  row_names_gp= gpar(fontsize = 10, fontface = "bold",col = row_colors),
+  row_names_side = "left"
+)
+
+pdf(paste0(outdir, "core_upset_6groups.pdf"), width = 8, height = 6)
+draw(p)
+dev.off() 
+
+
+#  core ASVs
+shared_all <- Reduce(intersect, list(
+  core_hc_c, core_hc_i, core_hc_s,
+  core_lc_c, core_lc_i, core_lc_s
+))
+cat("Shared core ASVs (all 6 groups):", length(shared_all), "\n")
+tax_table(S16_rel)[shared_all, ] %>%
+  as.data.frame() %>%
+  dplyr::select(Phylum, Family, Genus)
+comb_name(m)
+comb_size(m)
+
+data.frame(
+  combination = comb_name(m),
+  size        = comb_size(m)
+) %>% arrange(desc(size))
+
+```
+ HC groups consistently have more core ASVs than LC groups in the same region, suggesting Long COVID is associated with a loss of core microbiota stability.
+ 
+ Top bars (Intersection size)
+Each bar represents a specific combination of groups sharing the same ASVs. The dots below indicate which groups are involved.
+
+
+11 shared ASVs (all groups)
+= Universal gut core microbiota
+= Stable regardless of Long COVID or intestinal region
+
+HC has more unique core ASVs than LC
+= Long COVID associated with loss of region-specific core bacteria
+
+LC-Cecum has the smallest core (n=22)
+= Cecum most affected in Long COVID
+= Most depleted of stable bacterial residents
+
+
+```{r }
+
+# asv table
+asv_table_path = "/Users/wenxia.ren/Documents/16SrRNA/results/exported/feature-table/feature-table.tsv"
+# feature table
+# there are around 300,000 asv in this table
+asv_mat <- read.table(asv_table_path,header = TRUE, row.names = 1, sep = "\t", skip = 1, comment.char = "")
+asv_mat <- data.frame(asv_mat)
+asv_mat
+
+# taxa
+taxa_table_path = "/Users/wenxia.ren/Documents/16SrRNA/results/exported/taxonomy/taxonomy.tsv"
+# the OUT_ID (matching with ASV table), the
+# id, Taxon, Confidence
+taxa_mat <- read.table(taxa_table_path,header = TRUE, row.names = 1, sep = "\t")
+# taxonomy into 7 classe
+tax_split <- taxa_mat %>%
+  separate(Taxon, into = c("Domain","Phylum","Class","Order","Family","Genus","Species"),sep = ";", fill = "right") %>%
+  mutate(across(everything(), ~ str_trim(.))) %>%
+  mutate(across(everything(), ~ na_if(., "")))
+tax_split <- as.matrix(tax_split[, 1:7])
+# metadata
+meta <- read.table("/Users/wenxia.ren/Documents/16SrRNA/rawdata/metadata.txt",header = TRUE, row.names = 1, sep = "\t")
+meta$status <- factor(meta$status, levels = c("HC", "LC"))
+meta$region <- factor(meta$region, levels = c("Cecum", "Ileum", "Sigmoid"))
+meta$group<- factor(meta$group, levels = c("HC-C", "LC-C", "HC-I","LC-I","HC-S","LC-S"))
+# combing taxa and asv together
+merged_taxa <- cbind(taxa_mat, tax_split[rownames(taxa_mat), ])
+asv_taxa = cbind(asv_mat, merged_taxa[rownames(asv_mat), ])
+
+```
+
+```{r microbiome cluster tree}
+# collapse to genus 
+ps_genus <- tax_glom(S16_filtered, taxrank = "Genus")
+ps_genus_rel <- transform_sample_counts(ps_genus, function(x) x/sum(x))
+genus_mat <- t(as.matrix(otu_table(ps_genus_rel)))
+# top 20 genus
+#top15 <- names(sort(colMeans(genus_mat), decreasing = TRUE))[1:15]
+top20 <- names(sort(colMeans(genus_mat), decreasing = TRUE))[1:20]
+#top25 <- names(sort(colMeans(genus_mat), decreasing = TRUE))[1:25]
+coverage <- sum(colMeans(genus_mat)[top20])
+cat("Top 20 genus:", round(coverage * 100, 1), "%\n")
+# top10: 56.9 %, top15: 64.1 %, top20:69.6 %, top 25: 74.2 %
+genus_top20 <- genus_mat[, top20]
+genus_names <- as.data.frame(tax_table(ps_genus_rel))[top20, "Genus"]
+genus_names <- gsub("g__", "", genus_names)
+colnames(genus_top20) <- genus_names
+# calculate the distance matrix based on the top 20 genus
+dist_genus <- dist(genus_top20, method = "euclidean")
+# Ward D2 cluster
+hc <- hclust(dist_genus, method = "ward.D2")
+# decide how many clusters to cut cluster
+library(factoextra)
+genus_mat_plain <- as.matrix(genus_top20)
+class(genus_mat_plain)  # "matrix" "array"
+dim(genus_mat_plain)    # 45 × 20
+# Silhouette
+fviz_nbclust(genus_mat_plain,FUN = hcut,method = "silhouette",k.max = 12) +labs(title = "Optimal number of clusters — Silhouette method")
+# based on that, we choose 3
+k <- 3
+clusters <- cutree(hc, k = k)
+table(clusters)
+table(clusters, annotation_row$status)
+#
+genus_top20_mat <- as.matrix(genus_top20)
+#
+cat("dim:", dim(genus_top20_mat), "\n")  # 45 × 20
+cat("top5:", head(rownames(genus_top20_mat)), "\n")
+cat("column names:", colnames(genus_top20_mat), "\n")
+# annotation
+meta_df <- as.data.frame(sample_data(S16_filtered))
+annotation_row <- data.frame(
+    status  = meta_df[rownames(genus_top20_mat), "status"],    
+    Cluster = paste0("C", clusters[rownames(genus_top20_mat)])
+)
+
+rownames(annotation_row) <- rownames(genus_top20_mat)
+head(annotation_row)
+cat(sum(is.na(annotation_row)), "\n")
+# cluster
+dist_genus <- dist(genus_top20_mat, method = "euclidean")
+hc <- hclust(dist_genus, method = "ward.D2")
+# color 
+ann_colors <- list(
+    status  = c("HC" = "lightblue", "LC" = "indianred1"),
+    Cluster = c("C1" = "#E41A1C", "C2" = "#377EB8",
+                "C3" = "#4DAF4A")
+)
+# plot
+taxa_heatmap = pheatmap(
+    t(genus_top20_mat),
+    cluster_cols    = hc,
+    cluster_rows    = TRUE,
+    annotation_col  = annotation_row,
+    annotation_colors = ann_colors,
+    color = colorRampPalette(c("white", "#E64B35"))(100),
+    show_colnames   = TRUE,
+    fontsize_row    = 9,
+    #main = "Top 20 Taxa — hierarchical clustering"
+)
+
+ggsave("/Users/wenxia.ren/Documents/16SrRNA/figures/taxa_heatmap.pdf",taxa_heatmap, width = 7, height = 8)
+
+
+tab <- table(clusters, annotation_row$status)
+print(tab)
+print(round(prop.table(tab, margin = 1) * 100, 1))
+fisher.test(tab)
+
+
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+cluster_means_long <- as.data.frame(genus_top20_mat) %>%
+    mutate(cluster = paste0("C", clusters[rownames(.)])) %>%
+    group_by(cluster) %>%
+    summarise(across(everything(), mean)) %>%
+    pivot_longer(-cluster,
+                 names_to  = "genus",
+                 values_to = "mean_abun")
+cluster_labels <- c(
+    "C1" = "C1\n(n=30, HC=33%, LC=67%)",
+    "C2" = "C2\n(n=10, HC=70%, LC=30%)",
+    "C3" = "C3\n(n=5,  HC=40%, LC=60%)"
+)
+cluster_means_long <- cluster_means_long %>%
+    mutate(cluster_label = cluster_labels[cluster])
+ggplot(cluster_means_long,
+       aes(x = "", y = mean_abun, fill = genus)) +
+    geom_bar(stat = "identity", width = 1, color = "white", linewidth = 0.3) +
+    coord_polar(theta = "y") +
+    facet_wrap(~ cluster_label, ncol = 3) +
+    labs(
+        title = "Mean genus composition per microbiome cluster",
+        fill  = "Genus"
+    ) +
+    theme_void() +
+    theme(
+        legend.position  = "right",
+        legend.text      = element_text(size = 8),
+        legend.key.size  = unit(0.4, "cm"),
+        strip.text       = element_text(size = 10, face = "bold"),
+        plot.title       = element_text(size = 12, face = "bold",
+                                        hjust = 0.5),
+        panel.spacing    = unit(1, "cm")
+    )
+```
+
+
+
+```{r Differential Abundance Analysis}
+#####
+
+ 
+
+###3
+
+
+
+
+
+
+# Differential abundance analysis of the gut microbiota composition at the phylum, family, and genus levels in long covid group 
+# Differential bacterial abundance is expressed as log2 fold change (log2FC); 
+# positive or negative values indicate an increase or decrease proportional to the absolute value of log2FC. 
+# ANCOM-BC replotting
+# /Users/wenxia.ren/Documents/16SrRNA/results/exported/ancombc-l6-status-global-status
+lfc  <- read.csv("/Users/wenxia.ren/Documents/16SrRNA/results/exported/ancombc-l6-status/lfc_slice.csv",  row.names = 1)
+qval <- read.csv("/Users/wenxia.ren/Documents/16SrRNA/results/exported/ancombc-l6-status/q_val_slice.csv", row.names = 1)
+pval <- read.csv("/Users/wenxia.ren/Documents/16SrRNA/results/exported/ancombc-l6-status/p_val_slice.csv", row.names = 1)
+se   <- read.csv("/Users/wenxia.ren/Documents/16SrRNA/results/exported/ancombc-l6-status/se_slice.csv",    row.names = 1)
+# extract the data, they are at the second column
+col <- 2
+ancombc_res  <- data.frame(
+  taxon = rownames(lfc),
+  lfc   = lfc[, col],
+  se    = se[, col],
+  pval  = pval[, col],
+  qval  = qval[, col]
+)
+
+ancombc_lfc_high <- ancombc_res %>%
+  filter(abs(lfc) > 2.5)
+# based on qval（q < 0.05）
+ancombc_sig <- ancombc_res %>%
+  filter(qval < 0.05) %>%
+  arrange(lfc) %>%
+  mutate(direction = ifelse(lfc > 0, "LC enriched", "LC depleted"),
+         id = str_extract(taxon, "f__[^;]+") %>% str_replace("f__", ""))
+
+ancombc_sig <- ancombc_sig %>% filter(!is.na(id))
+
+p_ancombc <- ggplot(ancombc_sig, 
+                    aes(x = lfc, y = reorder(id, lfc), fill = direction)) +
+  geom_bar(stat = "identity") +
+  scale_fill_manual(values = c("LC enriched" = "indianred1",
+                               "LC depleted" = "lightblue")) +
+  labs(x = "LogFC LC vs. HC", y = "Family", 
+       title = "Differential Taxa Abundance (qval < 0.05)",
+       fill = "") +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  theme_bw() +
+  theme(legend.position = "bottom",
+        axis.text.y = element_text(size = 10))
+p_ancombc
+ggsave("/Users/wenxia.ren/Documents/16SrRNA/figures/ancombc_lfc_barplot.pdf",
+       p_ancombc, width = 7, height = 8)
+
+
+
+```
+
+```{r Differential Abundance Analysis - high lfc but without significance}
+# filter(abs(lfc) > 3 | (abs(lfc) > 2.5 & qval <= 0.05)) %>%
+# 在数据准备时加 alpha_val
+ancombc_lfc_high <- ancombc_res %>%
+  filter(qval <= 0.05) %>%
+  arrange(lfc) %>%
+  mutate(
+    direction  = ifelse(lfc > 0, "Long Covid enriched", "Long Covid depleted"),
+    id         = str_extract(taxon, "f__[^;]+") %>% str_replace("f__", ""),
+    qval_label = ifelse(qval < 0.0001, "q<0.0001",
+                 ifelse(qval < 0.001,  paste0("q=", formatC(qval, digits=3, format="g")),
+                 ifelse(qval < 0.01,   paste0("q=", round(qval, 3)),
+                                       paste0("q=", round(qval, 3))))),
+    alpha_val  = ifelse(qval < 0.05, 1.0, 0.35)
+  ) %>%
+  filter(!is.na(id))
+
+ancombc_lfc_high
+# diverging plot
+p_diverging <- ggplot(ancombc_lfc_high,
+                      aes(x = lfc, y = reorder(id, lfc), 
+                          fill = direction)) +  # ← 加 alpha
+  geom_bar(stat = "identity", width = 0.7) +
+  geom_text(
+    aes(
+      label = qval_label,
+      hjust = ifelse(lfc > 0, -0.1, 1.1)
+    ),
+    size     = 3,
+    fontface = "italic",
+    color    = "grey30"
+  ) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+  scale_fill_manual(values = c(
+    "Long Covid enriched" = "#E64B35",
+    "Long Covid depleted" = "#4DBBD5"
+  )) +
+  scale_alpha_identity(                          # ← 直接用数值作为 alpha
+    guide  = "legend",
+    name   = "",
+    breaks = c(1.0, 0.35),
+    labels = c("q < 0.05", "q ≥ 0.05")          # ← 图例说明
+  ) +
+  scale_x_continuous(
+    expand = expansion(mult = c(0.25, 0.25))
+  ) +
+  labs(
+    x     = "Log Fold Change (LC vs. HC)",
+    y     = "Genus",
+    title = "High-effect Differential Taxa (|LFC| > 2.5)",
+    fill  = ""
+  ) +
+  theme_bw() +
+  theme(
+    legend.position  = "bottom",
+    axis.text.y      = element_text(size = 10, face = "italic"),
+    axis.text.x      = element_text(size = 10),
+    axis.title       = element_text(size = 11, face = "bold"),
+    plot.title       = element_text(size = 12, face = "bold", hjust = 0.5),
+    panel.grid.minor = element_blank()
+  )
+
+p_diverging
+
+ggsave(
+  "/Users/wenxia.ren/Documents/16SrRNA/figures/ancombc_diverging_lfc.pdf",
+  p_diverging,
+  width  = 8,
+  height = 7
+)
+
+
+
+
+
+
+
+ancombc_lfc_high <- ancombc_res %>%
+  filter(qval <= 0.05) %>%  # 只保留显著的
+  arrange(lfc) %>%
+  mutate(
+    direction  = ifelse(lfc > 0, "Long Covid enriched", "Long Covid depleted"),
+    id         = str_extract(taxon, "f__[^;]+") %>% str_replace("f__", ""),
+    qval_label = ifelse(qval < 0.0001, "q<0.0001",
+                 ifelse(qval < 0.001,  paste0("q=", formatC(qval, digits=3, format="g")),
+                 ifelse(qval < 0.01,   paste0("q=", round(qval, 3)),
+                                       paste0("q=", round(qval, 3)))))
+  ) %>%
+  filter(!is.na(id))
+
+# diverging plot（
+p_diverging <- ggplot(ancombc_lfc_high,
+                      aes(x = lfc, y = reorder(id, lfc),
+                          fill = direction)) +
+  geom_bar(stat = "identity", width = 0.7) +
+  geom_text(
+    aes(
+      label = qval_label,
+      hjust = ifelse(lfc > 0, -0.1, 1.1)
+    ),
+    size     = 3,
+    fontface = "italic",
+    color    = "grey30"
+  ) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+  scale_fill_manual(values = c(
+    "Long Covid enriched" = "#E64B35",
+    "Long Covid depleted" = "#4DBBD5"
+  )) +
+  scale_x_continuous(
+    expand = expansion(mult = c(0.25, 0.25))
+  ) +
+  labs(
+    x     = "Log Fold Change (LC vs. HC)",
+    y     = "Family",
+    fill  = ""
+  ) +
+  theme_bw() +
+  theme(
+    legend.position  = "bottom",
+    axis.text.y      = element_text(size = 10, face = "italic"),
+    axis.text.x      = element_text(size = 10),
+    axis.title       = element_text(size = 11, face = "bold"),
+    plot.title       = element_text(size = 12, face = "bold", hjust = 0.5),
+    panel.grid.minor = element_blank()
+  )
+
+p_diverging
+
+ggsave(
+  "/Users/wenxia.ren/Documents/16SrRNA/figures/ancombc_diverging_lfc.pdf",
+  p_diverging,
+  width  = 8,
+  height = 7
+)
+
+
+
+
+# plot with both lfc and qval labels
+p_diverging <- ggplot(ancombc_lfc_high,
+                      aes(x = lfc, y = reorder(id, lfc),
+                          fill = direction)) +
+  geom_bar(stat = "identity", width = 0.5) +
+  geom_text(
+    aes(
+      label = paste0(round(lfc, 2), " (", qval_label, ")"),  # 同时显示lfc和q值
+      hjust = ifelse(lfc > 0, -0.1, 1.1)
+    ),
+    size     = 3,
+    fontface = "italic",
+    color    = "grey30"
+  ) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+  scale_fill_manual(values = c(
+    "Long Covid enriched" = "#E64B35",
+    "Long Covid depleted" = "#4DBBD5"
+  )) +
+  scale_x_continuous(
+    expand = expansion(mult = c(0.4, 0.4))  # 稍微扩大一点给label留空间
+  ) +
+  labs(
+    x     = "Log Fold Change (LC vs. HC)",
+    y     = "Family",
+    fill  = ""
+  ) +
+  theme_bw() +
+  theme(
+    legend.position  = "bottom",
+    axis.text.y      = element_text(size = 10, face = "italic"),
+    axis.text.x      = element_text(size = 10),
+    axis.title       = element_text(size = 11, face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+
+p_diverging
+
+
+
+# 从phyloseq对象提取taxonomy表
+tax_table_df <- as.data.frame(tax_table(S16)) %>%
+  rownames_to_column("ASV")
+
+# 查看显著genus对应的科和门
+sig_genera <- c("Thomasclavelia", "Flavonifractor", "Actinomyces", 
+                "Lachnoclostridium", "Bilophila", "Sellimonas",
+                "Hungatella", "Extibacter", "Streptococcus",
+                "Olsenella", "Lachnospiraceae_UCG-004",
+                "UCG-002", "UCG-003", "Lachnospiraceae_UCG-010","Incertae_Sedis")
+
+tax_table_df %>%
+  filter(Genus %in% sig_genera) %>%
+  select(Phylum, Class, Order, Family, Genus) %>%
+  distinct() %>%
+  arrange(Phylum)
+
+
+```
+
+```{r Differential Abundance Analysis - volcano plot}
+
+library(ggplot2)
+library(ggrepel)
+# -log10 transforamtion
+volcano_df <- ancombc_res %>%
+  mutate(neg_log10_q = -log10(qval),
+    significance = case_when(qval < 0.05 & lfc > 0 ~ "LC enriched", qval < 0.05 & lfc < 0 ~ "HC enriched",TRUE~ "Not significant"),
+    taxa_id = str_extract(taxon, "g__[^;]+") %>% str_replace("g__", ""))%>%
+  filter(!is.na(taxa_id ))
+# genus with significances
+sig_labels <- volcano_df %>%
+  filter(qval < 0.05) %>%
+  arrange(desc(abs(lfc)))
+# plot volcano plot
+p_volcano <- ggplot(volcano_df,aes(x = lfc, y = neg_log10_q,color = significance)) +
+  geom_point(data = filter(volcano_df, significance == "Not significant"), size = 2, alpha = 0.4) +
+  geom_point(data = filter(volcano_df, significance != "Not significant"),size = 3, alpha = 0.9) +
+  # adjusted p = 0.05
+  geom_hline(yintercept = -log10(0.05),linetype = "dashed",color = "orange",linewidth  = 0.8) +
+  geom_vline(xintercept = 0,linetype   = "solid",color = "grey50",linewidth  = 0.5) +
+  #  with significant labels. 
+  geom_text_repel(
+    data        = sig_labels,
+    aes(label   = taxa_id),
+    size        = 3,
+    fontface    = "italic",
+    max.overlaps = Inf,
+    box.padding  = 0.5,
+    point.padding = 0.3
+  ) +
+  scale_color_manual(values = c("LC enriched"= "indianred1","HC enriched"= "lightblue", "Not significant" = "grey70"
+  )) +
+  # annotation with arrow
+  annotate("text", x = -0.5, y = max(volcano_df$neg_log10_q) * 0.95,label = "← HC", color = "lightblue",fontface = "bold", size = 4) +
+  annotate("text", x = 0.5, y = max(volcano_df$neg_log10_q) * 0.95,label = "LC →", color = "indianred1",fontface = "bold", size = 4) +
+  labs( x= "LogFC LC vs HC", y= expression(bold(-Log[10](italic(P)[adj]))), title = "Differential Taxa Abundance",color = "") +
+  theme_bw() +
+  theme(legend.position  = "bottom",
+    legend.text      = element_text(size = 12, face = "bold"),
+    axis.text.x         = element_text(size = 14, face = "bold"),
+    axis.text.y         = element_text(size = 14, face = "bold"),
+    axis.title.y =element_text(size = 14, face = "bold"),
+    axis.title.x =element_text(size = 14, face = "bold"),
+    plot.title       = element_text(size = 14, face = "bold",hjust = 0.5),
+    panel.grid.minor = element_blank()
+  )
+
+
+
+p_volcano
+ggsave("/Users/wenxia.ren/Documents/16SrRNA/figures/ancombc_volcano_barplot.pdf",p_volcano, width = 8, height = 6)
+
+```
+
+
+
+```{r Differential Abundance Analysis - box plot}
+# relative abundance of key bacterial genera across the two groups 
+# plotting for each taxa, the pvalue significane is from the AMCOB-BC result, which is adjusted by FDR (qval < 0.05)
+library(tidyverse)
+library(ggplot2)
+library(ggpubr)
+meta <- read.table("/Users/wenxia.ren/Documents/16SrRNA/rawdata/metadata.txt", sep = "\t", header = TRUE, comment.char = "")
+# name the first column 
+meta <- meta %>%rename(SampleID = 1)
+# read feature table
+ASV_table <- read.table("/Users/wenxia.ren/Documents/16SrRNA/results/exported/table-l6/feature-table-l6.tsv",
+                        sep = "\t", header = TRUE, skip = 1, comment.char = "", check.names = FALSE)
+rownames(ASV_table) <- ASV_table[, 1]
+ASV_table <- ASV_table[, -1]
+# extract genus（qval < 0.05，statusLC）
+lfc  <- read.csv("/Users/wenxia.ren/Documents/16SrRNA/results/exported/ancombc-l6-status-global-status/lfc_slice.csv",  row.names = 1)
+qval <- read.csv("/Users/wenxia.ren/Documents/16SrRNA/results/exported/ancombc-l6-status-global-status/q_val_slice.csv", row.names = 1)
+sig_taxa <- rownames(qval)[qval$statusLC < 0.05]
+# add a taxa
+# sig_taxa <- rownames(qval)[abs(lfc[, 2]) > 3 | (abs(lfc[, 2]) > 2.5 & qval[, 2] < 0.05)]
+cat("significanyly expressed taxa:", length(sig_taxa), "\n")
+cat(sig_taxa, sep = "\n")
+# there are 11
+# extract  genus abundacne and convert 
+ASV_sig <- ASV_table[sig_taxa, , drop = FALSE]
+# 1, based on row, 2 based on column
+ASV_relative_ab <- sweep(ASV_sig, 2, colSums(ASV_table), FUN = "/") * 100
+# change forma
+library(dplyr)
+select <- dplyr::select
+df <- ASV_relative_ab  %>%
+  as.data.frame() %>%
+  rownames_to_column("taxon") %>%
+  pivot_longer(-taxon, names_to = "SampleID", values_to = "abundance") %>%
+  left_join(meta %>% select(SampleID, status), by = "SampleID") %>%
+  filter(!is.na(status)) %>%
+  mutate(
+    status = factor(status, levels = c("HC", "LC")),
+    genus = gsub(".*g__", "", taxon),
+    genus = ifelse(genus == "" | is.na(genus), taxon, genus)
+  )
+# qval into  data frame
+qval_df <- qval %>%
+  rownames_to_column("taxon") %>%
+  dplyr::select(taxon, q = statusLC) %>%  
+  mutate(
+    genus = gsub(".*g__", "", taxon),
+    genus = ifelse(genus == "" | is.na(genus), taxon, genus),
+    sig_label = ifelse(q > 0.05, 
+                       "ns",
+                       formatC(q, format = "e", digits = 2)) 
+  )
+
+
+# merge df
+df <- ASV_relative_ab %>%
+  as.data.frame() %>%
+  rownames_to_column("taxon") %>%
+  pivot_longer(-taxon, names_to = "SampleID", values_to = "abundance") %>%
+  left_join(meta %>% dplyr::select(SampleID, status), by = "SampleID") %>%
+  filter(!is.na(status)) %>%
+  mutate(
+    status = factor(status, levels = c("HC", "LC")),
+    genus  = gsub(".*g__", "", taxon),
+    genus  = ifelse(genus == "" | is.na(genus), taxon, genus)
+  ) %>%
+  left_join(qval_df %>% dplyr::select(taxon, q, sig_label),
+            by = "taxon")   # ← merge qvalue and taxon
+# genus 
+label_df <- df %>%
+  distinct(genus, q, sig_label) %>%
+  mutate(y_pos = Inf)
+# plotting
+p <- ggplot(df, aes(x = status, y = abundance, fill = status)) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.7, width = 0.5) +
+  geom_jitter(width = 0.15, size = 1.5, alpha = 0.6, color = "black") +
+  geom_text(data= label_df,aes(x = 1.5, y = y_pos, label = paste0("p=",sig_label)),inherit.aes = FALSE,
+    vjust = 1.5,size= 5,fontface= "bold") +
+  scale_fill_manual(values = c("HC" = "lightblue", "LC" = "indianred1")) +
+  facet_wrap(~ genus, scales = "free_y", ncol = 5) +
+  labs(x = "", y = "Relative Abundance (%)", fill = "Status") +
+  theme_bw() +
+  theme(
+    strip.text       = element_text(size = 12, face = "italic"),
+    axis.text.x      = element_text(size = 12, face = "bold"),
+    axis.text.y      = element_text(size = 12, face = "bold"),
+    panel.spacing    = unit(1, "lines")
+  )
+p
+ggsave("/Users/wenxia.ren/Documents/16SrRNA/figures/ancombc_boxplot.pdf",p,width= 20,height = 12)
+
+```
+
+
+```{r microbial co-occurrence network}
+
+# ==== Bray-Curtis PCoA ====
+
+# 1. 计算 Bray-Curtis 距离（用相对丰度）
+bray_dist <- vegdist(t(otu_table(S16_rel)), method = "bray")
+
+# 2. PCoA
+bray_pcoa <- ordinate(S16_rel, method = "PCoA", distance = bray_dist)
+
+# 3. 方差解释比例
+eig  <- bray_pcoa$values$Eigenvalues
+pct1 <- round(100 * eig[1] / sum(eig[eig > 0]), 1)
+pct2 <- round(100 * eig[2] / sum(eig[eig > 0]), 1)
+
+# 4. PERMANOVA
+meta_df <- data.frame(sample_data(S16_rel))
+set.seed(1)
+perm_bray <- adonis2(
+  bray_dist ~ status ,
+  data         = meta_df,
+  permutations = 2000,
+  by           = "margin"
+)
+print(perm_bray)
+
+r2   <- round(perm_bray$R2[1] * 100, 1)
+pval <- round(perm_bray$`Pr(>F)`[1], 3)
+
+# 5. PERMDISP
+permdisp_bray <- betadisper(bray_dist, meta_df$status)
+permutest(permdisp_bray, permutations = 2000)
+
+# 6. 提取坐标
+pcoa_df_bray <- plot_ordination(S16_rel, bray_pcoa, justDF = TRUE)
+
+# 7. 画图
+p_bray <- ggplot(pcoa_df_bray, 
+                  aes(x = Axis.1, y = Axis.2, color = status, shape = region)) +
+  geom_point(size = 3, alpha = 0.8) +
+  stat_ellipse(aes(group = status, color = status),
+               linetype = "solid", level = 0.95) +
+  scale_color_manual(values = c("HC" = "#4DBBD5", "LC" = "#E64B35")) +
+  scale_shape_manual(values = c("cecum" = 16, "ileum" = 17, "sigmoid" = 15)) +
+  geom_vline(xintercept = 0, linetype = "dotted", color = "grey50") +
+  geom_hline(yintercept = 0, linetype = "dotted", color = "grey50") +
+  annotate("text", x = Inf, y = Inf,
+           label = paste0("PERMANOVA\nR²=", r2, "%, p=", pval),
+           hjust = 1.1, vjust = 1.5, size = 3.5) +
+  labs(
+    title = "Bray-Curtis PCoA",
+    x     = paste0("PCoA1 (", pct1, "%)"),
+    y     = paste0("PCoA2 (", pct2, "%)")
+  ) +
+  theme_bw() +
+  theme(
+    plot.title   = element_text(size = 13, face = "bold", hjust = 0.5),
+    axis.title   = element_text(size = 11, face = "bold"),
+    axis.text    = element_text(size = 10),
+    legend.title = element_text(size = 11, face = "bold"),
+    legend.text  = element_text(size = 10)
+  )
+
+p_bray
+
+ggsave(paste0(outdir, "bray_curtis_PCoA.pdf"),
+       p_bray, width = 7, height = 6)
+
+# 8. 和 Aitchison 拼在一起比较
+p_compare <- new_pcoa2 + p_bray +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+
+p_compare
+
+ggsave(paste0(outdir, "aitchison_vs_braycurtis_PCoA.pdf"),
+       p_compare, width = 14, height = 6)
+
+
+
+
+```
+
+1-based on clr
+Bray-Curtis based on relative abundance
+both show the 肠道菌群整体构成存在显著差异
+
+```{r microbial co-occurrence network}
+
+# ==== Bray-Curtis PCoA per region ====
+
+regions <- c("cecum", "ileum", "sigmoid")
+
+bray_region_plots   <- list()
+bray_permdisp_plots <- list()
+
+for (reg in regions) {
+  
+  ps_r <- subset_samples(S16_rel, region == reg)
+  
+  # 计算 Bray-Curtis 距离
+  bray_r <- vegdist(t(otu_table(ps_r)), method = "bray")
+  
+  # PERMANOVA
+  meta_r <- data.frame(sample_data(ps_r))
+  set.seed(1)
+  perm_r  <- adonis2(bray_r ~ status, data = meta_r, permutations = 2000)
+  r2      <- round(perm_r$R2[1] * 100, 1)
+  pval    <- round(perm_r$`Pr(>F)`[1], 3)
+  
+  # PERMDISP
+  permdisp_r <- betadisper(bray_r, meta_r$status)
+  disp_p     <- round(permutest(permdisp_r, permutations = 2000)$tab$`Pr(>F)`[1], 3)
+  
+  cat("Region:", reg, "\n")
+  cat("  Bray-Curtis PERMANOVA: R²=", r2, "%, p=", pval, "\n")
+  cat("  PERMDISP: p=", disp_p, "\n\n")
+  
+  # PCoA
+  pcoa_r <- ordinate(ps_r, method = "PCoA", distance = bray_r)
+  eig_r  <- pcoa_r$values$Eigenvalues
+  p1     <- round(100 * eig_r[1] / sum(eig_r[eig_r > 0]), 1)
+  p2     <- round(100 * eig_r[2] / sum(eig_r[eig_r > 0]), 1)
+  
+  df_r        <- plot_ordination(ps_r, pcoa_r, justDF = TRUE)
+  df_r$status <- factor(df_r$status, levels = c("HC", "LC"))
+  
+  plot_title <- paste0("Bray-Curtis\n", toupper(reg))
+  x_lab      <- paste0("PCoA1 (", p1, "%)")
+  y_lab      <- paste0("PCoA2 (", p2, "%)")
+  annot_text <- paste0("R²=", r2, "%, p=", pval)
+  
+  # PCoA 图
+  p_pcoa_r <- ggplot(df_r, aes(x = Axis.1, y = Axis.2, color = status)) +
+    geom_point(size = 3, alpha = 0.8) +
+    stat_ellipse(aes(group = status, color = status),
+                 linetype = "solid", level = 0.95) +
+    scale_color_manual(values = c("HC" = "#4DBBD5", "LC" = "#E64B35")) +
+    geom_vline(xintercept = 0, linetype = "dotted", color = "grey50") +
+    geom_hline(yintercept = 0, linetype = "dotted", color = "grey50") +
+    annotate("text", x = Inf, y = Inf, label = annot_text,
+             hjust = 1.1, vjust = 1.5, size = 3.5) +
+    labs(title = plot_title, x = x_lab, y = y_lab) +
+    theme_bw() +
+    theme(
+      plot.title      = element_text(size = 11, face = "bold", hjust = 0.5),
+      axis.title      = element_text(size = 10, face = "bold"),
+      axis.text       = element_text(size = 9),
+      legend.position = "none"
+    )
+  
+  # PERMDISP 图
+  disp_title <- paste0(toupper(reg), "\nPERMDISP p=", disp_p)
+  
+  p_disp_r <- ggplot() +
+    geom_boxplot(
+      aes(x = permdisp_r$group, y = permdisp_r$distances,
+          color = permdisp_r$group),
+      width = 0.5, outlier.shape = NA
+    ) +
+    geom_jitter(
+      aes(x = permdisp_r$group, y = permdisp_r$distances,
+          color = permdisp_r$group),
+      width = 0.2, size = 2, alpha = 0.8
+    ) +
+    scale_color_manual(values = c("HC" = "#4DBBD5", "LC" = "#E64B35")) +
+    labs(x = "", y = "Distance to centroid", title = disp_title) +
+    theme_bw() +
+    theme(
+      legend.position = "none",
+      plot.title      = element_text(size = 10, face = "bold", hjust = 0.5),
+      axis.title      = element_text(size = 10, face = "bold"),
+      axis.text       = element_text(size = 9)
+    )
+  
+  bray_region_plots[[reg]]   <- p_pcoa_r
+  bray_permdisp_plots[[reg]] <- p_disp_r
+}
+
+# ==== 拼图 ====
+p_bray_pcoa_row <- bray_region_plots[["cecum"]] +
+                   bray_region_plots[["ileum"]] +
+                   bray_region_plots[["sigmoid"]]
+
+p_bray_disp_row <- bray_permdisp_plots[["cecum"]] +
+                   bray_permdisp_plots[["ileum"]] +
+                   bray_permdisp_plots[["sigmoid"]]
+
+p_bray_regions <- p_bray_pcoa_row / p_bray_disp_row +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+
+p_bray_regions
+
+ggsave(
+  paste0(outdir, "bray_curtis_per_region.pdf"),
+  p_bray_regions,
+  width  = 15,
+  height = 10
+)
+```
+
+
+
+
+
+```{r microbial co-occurrence network}
+# 安装
+BiocManager::install("ALDEx2")
+library(ALDEx2)
+
+# 准备数据
+counts_mat <- as.matrix(otu_table(S16_filtered))  # 原始 counts，不归一化
+groups     <- sample_data(S16_filtered)$status     # HC or LC
+
+# 运行 ALDEx2
+set.seed(42)
+aldex_res <- aldex(
+  reads      = counts_mat,
+  conditions = as.character(groups),
+  mc.samples = 128,        # Monte Carlo 采样次数
+  test       = "t",        # t-test
+  effect     = TRUE,       # 计算效应量
+  denom      = "all"       # 用所有 ASV 做 CLR
+)
+
+# 查看结果
+head(aldex_res)
+
+# 筛选显著
+aldex_sig <- aldex_res %>%
+  rownames_to_column("taxon") %>%
+  filter(wi.eBH < 0.05) %>%    # Wilcoxon BH adjusted p
+  arrange(effect)               # 按效应量排序
+aldex_sig 
+
+
+
+
+# 获取 tax_table
+tax_df <- as.data.frame(tax_table(S16_filtered))
+
+# 加入 genus 名字
+aldex_sig <- aldex_res %>%
+  rownames_to_column("taxon") %>%
+  filter(wi.eBH < 0.05) %>%
+  arrange(effect) %>%
+  left_join(
+    tax_df %>% rownames_to_column("taxon") %>%
+      dplyr::select(taxon, Phylum, Family, Genus),
+    by = "taxon"
+  ) %>%
+  mutate(
+    genus_label = gsub("g__", "", Genus),
+    genus_label = ifelse(is.na(genus_label) | genus_label == "",
+                         gsub("f__", "", Family),
+                         genus_label)
+  )
+
+print(aldex_sig[, c("taxon", "genus_label", "effect", "wi.eBH")])
+```
