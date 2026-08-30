@@ -1,9 +1,9 @@
 # ======================================================================================================================
-# Script: All_Imm_extract.R
+# Script: annotating_merging_Imm_non_Imm.R
 # Author: Wenxia Ren
-# Purpose: Annotate and Subset Seurat object by grouping and sample_region_names
-# Input: the raw All_Imm (Seurat object)
-# Output: RDS files for each group
+# Purpose: Annotate and merging immune cells and non-immune cells together
+# Input: Seurat object
+# Output: RDS files for each status-region combination
 # =======================================================================================================================
 # Load required libraries
 library(CellChat)
@@ -21,13 +21,12 @@ suppressPackageStartupMessages(library(circlize))
 library(NMF)
 library(ggalluvial)
 print("packages loading done !!!")
-
-
+# merging immune cells and non-immune cells together
 merging_imm_and_non_imm <- function(Imm_path,non_Imm_path,remove_sample = NULL,prefix) {
   out_dir = "/Users/wenxia.ren/Documents/BINP51/subset_data_converted/"
   All_Imm <- readRDS(Imm_path)
   Non_Imm <- readRDS(non_Imm_path)
-##########################################################################  annotating the immune cells dataset ##################################### 
+# annotating the immune cells dataset
 # re-annotaing with the right cluster id, then annotating
   Idents(All_Imm) <- "reorder_cluster_3"
   labels <- Idents(All_Imm)
@@ -63,7 +62,7 @@ merging_imm_and_non_imm <- function(Imm_path,non_Imm_path,remove_sample = NULL,p
                       subset = sample_region_names != remove_sample)
     cat("Removed sample:", remove_sample, "\n")
   }
-################################################# now merging two seurat together ################################################# 
+# now merging two seurat object together 
     cat("All_Imm:", dim(All_Imm), "\n")
     cat("Non_Imm:", dim(Non_Imm), "\n")
     DefaultAssay(All_Imm) <- "RNA"
@@ -71,12 +70,9 @@ merging_imm_and_non_imm <- function(Imm_path,non_Imm_path,remove_sample = NULL,p
     combined <- merge(All_Imm, Non_Imm)
     rm(All_Imm, Non_Imm)
     combined <- JoinLayers(combined, assay = "RNA")
-    
     cat("Combined:", dim(combined), "\n")
     print(colnames(combined@meta.data))
     print("finishing merging !!!")
-    # re-normalize, generatw new data layer
-    #combined <- NormalizeData(combined, assay = "RNA")
     # validate
     Layers(combined)
     cat("data layer dim:", dim(GetAssayData(combined, layer = "data")), "\n")
@@ -95,7 +91,6 @@ merging_imm_and_non_imm(Imm_path,non_Imm_path,remove_sample = "KLIMP05I", prefix
 Imm_path = "/Users/wenxia.ren/Documents/BINP51/subset_data/HC_I_seurat.rds"
 non_Imm_path = "/Users/wenxia.ren/Documents/BINP51/subset_data/non_imm_HC_I_seurat.rds"
 merging_imm_and_non_imm(Imm_path,non_Imm_path,remove_sample = "HC08I",prefix = "HC_I")
-
 # mergeing celum for longcovid
 Imm_path = "/Users/wenxia.ren/Documents/BINP51/subset_data/LC_C_seurat.rds"
 non_Imm_path = "/Users/wenxia.ren/Documents/BINP51/subset_data/non_imm_LC_C_seurat.rds"
@@ -104,7 +99,6 @@ merging_imm_and_non_imm(Imm_path,non_Imm_path,remove_sample = NULL,prefix = "LC_
 Imm_path = "/Users/wenxia.ren/Documents/BINP51/subset_data/HC_C_seurat.rds"
 non_Imm_path = "/Users/wenxia.ren/Documents/BINP51/subset_data/non_imm_HC_C_seurat.rds"
 merging_imm_and_non_imm(Imm_path,non_Imm_path,remove_sample = NULL,prefix = "HC_C")
-
 # mergeing sigmoid for longcovid
 Imm_path = "/Users/wenxia.ren/Documents/BINP51/subset_data/LC_S_seurat.rds"
 non_Imm_path = "/Users/wenxia.ren/Documents/BINP51/subset_data/non_imm_LC_S_seurat.rds"
@@ -114,19 +108,11 @@ Imm_path = "/Users/wenxia.ren/Documents/BINP51/subset_data/HC_S_seurat.rds"
 non_Imm_path = "/Users/wenxia.ren/Documents/BINP51/subset_data/non_imm_HC_S_seurat.rds"
 merging_imm_and_non_imm(Imm_path,non_Imm_path,remove_sample = NULL,prefix = "HC_S")
 
-
-
-
-
-# ======================================================================================================================
-# Script: ID_convert.R
-# Author: Wenxia Ren
-# Purpose: convert ESBM id to hngn id 
-# Input: the raw seurat_object (Seurat object)
-# Output: RDS files
-# =======================================================================================================================
-
 # define function
+# ID_convert
+# Purpose: convert ESBM id to hngn id 
+# Input: Seurat object
+# Output: RDS files
 convert_gene_id_seurat <- function(
     input_rds,
     output_suffix = "_converted"
@@ -140,7 +126,6 @@ convert_gene_id_seurat <- function(
   ensg.genes <- genes[grepl("^ENSG", genes)]
   # mart <- useMart("ensembl", dataset="hsapiens_gene_ensembl")
   mart0 <- useEnsembl(biomart = "genes", dataset = "hsapiens_gene_ensembl")
-  
   mapping <- getBM(
     attributes = c("ensembl_gene_id", "hgnc_symbol"),
     filters     = "ensembl_gene_id",
@@ -151,14 +136,12 @@ convert_gene_id_seurat <- function(
   mapping <- mapping[mapping$hgnc_symbol != "", ]
   new.genes <- genes
   match.idx <- match(genes, mapping$ensembl_gene_id)
-  
   # match funtion returns the index number in the mapping$ensembl_gene_id, if no match , NA
   new.genes[!is.na(match.idx)] <- mapping$hgnc_symbol[match.idx[!is.na(match.idx)]]
   # remove NA,NA here indicates the gene without match）
   new.genes <- make.unique(new.genes)
   # write back to seurat
   rownames(seurat_object[["RNA"]]) <- new.genes
-  
   output_rds <- sub(
     "\\.rds$",
     paste0(output_suffix, ".rds"),
@@ -176,7 +159,6 @@ convert_gene_id_seurat <- function(
     match.idx
   )
   gc()
-  
   return(output_rds)
 }
 
@@ -195,19 +177,5 @@ converted_files <- lapply(
   rds_files[1:6],
   convert_gene_id_seurat
 )
-
-
-
-
-rds_path = "//Users/wenxia.ren/Documents/BINP51/subset_data_converted/HC_C_All_cells_converted.rds"
-# rds_path = "/proj/nobackup/sens2020504/wenxia_test/rawdata/IMM_all.rds"
-seurat_object <- readRDS(rds_path)
-seurat_object <- FindVariableFeatures(seurat_object, nfeatures = 3000)
-seurat_object <- ScaleData(seurat_object)
-seurat_object <- RunPCA(seurat_object, npcs = 50)
-ElbowPlot(seurat_object, ndims = 50)
-seurat_object <- RunUMAP(seurat_object, dims = 1:50)
-DimPlot(object = seurat_object, group.by= 'subset',label=T,label.size = 2.5)+ guides(color = guide_legend(override.aes = list(size=4), ncol=2) )
-
 
 
