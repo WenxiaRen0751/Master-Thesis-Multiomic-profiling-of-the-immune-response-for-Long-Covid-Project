@@ -65,4 +65,4 @@ This project implements end-to-end processing and analysis for:
 
 ## Data (access & restrictions)
 
-- This repository does not contain raw data. Seurat object, sample metadata and FASTQ data are NOT included, currently not yet published.
+- This repository does not contain raw data. Seurat object, sample metadata and FASTQ data are NOT included, currently not published.
