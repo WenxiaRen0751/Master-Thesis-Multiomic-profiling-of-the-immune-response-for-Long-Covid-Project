@@ -557,41 +557,6 @@ qiime tools view /Users/wenxia.ren/Documents/16SrRNA/results/seqs-filtered.qzv
 # Mean Length is 401.91, 9% 401
 //!SECTION
 
-############################################################################################################################################################################################################################################
-// NOTE - rarefaction depth selection for Alpha and beta diversity analysis
-"""
-//TODO - SRS to subsample all the reads
-qiime srs SRS \
-  --i-table  /Users/wenxia.ren/Documents/16SrRNA/results/feature-table-filtered2.qza \
-  --p-c-min 421033 \
-  --o-normalized-table  /Users/wenxia.ren/Documents/16SrRNA/results/normal.qza \
-  --verbose
-"""
-# you can upload this file "/Users/wenxia.ren/Documents/16SrRNA/results/feature-table-filtered2.qza" into the SRS Shiny App, u can see the change, it takes too long using the scripts
-//SECTION rarefaction depth selection for Alpha and beta diversity analysis
-# chooose the minimum sequence length for rarefaction depth: 3,060,653
-# alpha rarefaction， set as --p-max-depth the number of sequences of the biggest sample, 
-# so you can see full curves in the plot. samples with less depth are not removed from the rarefaction plot
-# 3,060,653
-time qiime diversity alpha-rarefaction \
-    --i-table /Users/wenxia.ren/Documents/16SrRNA/results/feature-table-filtered-fre.qza \
-    --i-phylogeny /Users/wenxia.ren/Documents/16SrRNA/results/rooted-tree.qza \
-    --p-max-depth 3060653 \
-    --p-steps 20 \
-    --p-metrics chao1 \
-    --p-metrics enspie \
-    --p-metrics faith_pd \
-    --p-metrics observed_features \
-    --p-metrics shannon \
-    --m-metadata-file /Users/wenxia.ren/Documents/16SrRNA/rawdata/metadata.txt \
-    --o-visualization /Users/wenxia.ren/Documents/16SrRNA/results/alpha-rarefaction-3.qzv
-# there will be 20 steps/points among 0-3,060,653
-# normally the 3,060,653 is enough for the alpha and beta diversity analysis, because the curve for observed features and shannon already reach the plateau, but I will choose 3,060,653, which is the minimum sequence number among all the samples, so that I can include all the samples in the downstream analysis.
-# time:  15:26.25 total
-qiime tools view /Users/wenxia.ren/Documents/16SrRNA/results/alpha-rarefaction-2.qzv
-# based on the results, we will choose the minimun depth, 262329
-
-//!SECTION
 //SECTION - phylogenetic tree construction
 # 1） de novo phylogenetic tree creation
 #  align ASV
@@ -652,7 +617,7 @@ time qiime phylogeny align-to-tree-mafft-fasttree \
 """
 
 //!SECTION
-//SECTION - diversity analysis
+//SECTION - diversity analysis, this part can be used as double check for the downstream analysis in R
 #############################################################################################################################################  
 # Alpha and beta diversity analysis
 # Core Metrics that QIIME 2 calculated
@@ -662,7 +627,7 @@ rm -rf /Users/wenxia.ren/Documents/16SrRNA/results/core-metrics-results
 time qiime diversity core-metrics-phylogenetic \
   --i-phylogeny /Users/wenxia.ren/Documents/16SrRNA/results/rooted-tree.qza \
   --i-table /Users/wenxia.ren/Documents/16SrRNA/results/feature-table-filtered-fre.qza \
-  --p-sampling-depth 266229 \
+  --p-sampling-depth 421033 \
   --m-metadata-file /Users/wenxia.ren/Documents/16SrRNA/rawdata/metadata.txt \
   --output-dir /Users/wenxia.ren/Documents/16SrRNA/results/core-metrics-results \
   --p-n-jobs-or-threads 13
